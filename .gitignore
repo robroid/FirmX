@@ -1,0 +1,17 @@
+# Build outputs
+/target/
+/dist/
+.last_built_version
+
+# Local user state & backups
+settings.json
+/backups/
+
+# Python / OS / IDE noise
+__pycache__/
+*.pyc
+*.log
+*.tmp
+Thumbs.db
+Desktop.ini
+.DS_Store
