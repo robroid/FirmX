@@ -30,7 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIo, CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 #[derive(Debug, Clone)]
@@ -325,8 +325,11 @@ impl HidDevice {
                             return Err((format!("Write error {rerr}"), is_disconnect_err(rerr)));
                         }
                     } else {
-                        CancelIo(self.handle);
+                        let (_, rerr) = cancel_and_drain_overlapped(self.handle, &mut ov_w);
                         CloseHandle(ev_w);
+                        if rerr != 0 && is_disconnect_err(rerr) {
+                            return Err((format!("Write error {rerr}"), true));
+                        }
                         return Err(("Write timeout".to_string(), false));
                     }
                 } else {
@@ -363,8 +366,11 @@ impl HidDevice {
                                 return Err((format!("Read error {rerr}"), is_disconnect_err(rerr)));
                             }
                         } else {
-                            CancelIo(self.handle);
+                            let (_, rerr) = cancel_and_drain_overlapped(self.handle, &mut ov_r);
                             CloseHandle(ev_r);
+                            if rerr != 0 && is_disconnect_err(rerr) {
+                                return Err((format!("Read error {rerr}"), true));
+                            }
                             return Err(("Timeout (mouse asleep or busy)".to_string(), false));
                         }
                     } else {
@@ -384,6 +390,34 @@ impl HidDevice {
             }
         }
         Err(("No matching response frame".to_string(), false))
+    }
+}
+
+/// Cancels a pending overlapped HID operation and blocks until the kernel driver
+/// finishes releasing `ov` and its associated stack buffer, preventing stack corruption.
+unsafe fn cancel_and_drain_overlapped(handle: HANDLE, ov: &mut OVERLAPPED) -> (bool, u32) {
+    const ERROR_NOT_FOUND: u32 = 1168;
+    const ERROR_OPERATION_ABORTED: u32 = 995;
+
+    let cancelled = CancelIoEx(handle, ov);
+    if cancelled == FALSE {
+        let cerr = GetLastError();
+        if cerr != ERROR_NOT_FOUND {
+            let _ = CancelIo(handle);
+        }
+    }
+
+    let mut transferred = 0u32;
+    let ok = GetOverlappedResult(handle, ov, &mut transferred, TRUE);
+    if ok != FALSE {
+        (true, 0)
+    } else {
+        let err = GetLastError();
+        if err == ERROR_OPERATION_ABORTED || err == ERROR_NOT_FOUND {
+            (false, 0)
+        } else {
+            (false, err)
+        }
     }
 }
 

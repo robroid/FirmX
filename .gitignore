@@ -3,9 +3,10 @@
 /dist/
 .last_built_version
 
-# Local user state & backups
+# Local user state, backups & design previews
 settings.json
 /backups/
+/docs/
 
 # Python / OS / IDE noise
 __pycache__/

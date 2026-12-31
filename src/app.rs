@@ -2,6 +2,11 @@
 //! currently supporting Ajazz AJ139 Pro 4K),
 //! typeset in Inter Variable with static Inter fallbacks.
 
+use crate::headset::{
+    set_app_mixer_active, set_headset_meters_active, spawn_headset_worker, HeadsetCommand,
+    HeadsetEvent, HeadsetLinkMode, HeadsetSnapshot,
+};
+use crate::audio_dsp::{DspEngineMode, EqPreset, HeadsetSettings, MicEffect};
 use crate::logo;
 use crate::protocol::{
     format_hex, ButtonAction, ConnectionKind, DpiLedMode, DpiStage, MouseConfig, SensorMode,
@@ -27,7 +32,7 @@ use eframe::egui::{
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // --- Bundled Inter Variable + static Inter weights (SIL OFL 1.1) ---
@@ -40,23 +45,23 @@ const FAM_MEDIUM: &str = "inter-medium";
 const FAM_SEMIBOLD: &str = "inter-semibold";
 
 // --- Pure Obsidian Monochrome Palette ---
-const BG_VOID: Color32 = Color32::from_rgb(6, 6, 7);       // #060607 main canvas
-const BG_RAIL: Color32 = Color32::from_rgb(10, 10, 12);    // #0A0A0C sidebar & caption bar
-const BG_STAGE: Color32 = Color32::from_rgb(9, 9, 11);     // #09090B hardware hero stage
-const BG_CARD: Color32 = Color32::from_rgb(15, 15, 18);    // #0F0F12 primary card surface
-const BG_TRACK: Color32 = Color32::from_rgb(22, 22, 26);   // #16161A inset tracks & controls
-const BG_HOVER: Color32 = Color32::from_rgb(31, 31, 37);   // #1F1F25 hover lift
-const BORDER_HAIR: Color32 = Color32::from_rgb(31, 31, 36);   // #1F1F24 hairline stroke
-const BORDER_SUB: Color32 = Color32::from_rgb(42, 42, 49);    // #2A2A31 subtle elevated stroke
-const BORDER_STRONG: Color32 = Color32::from_rgb(72, 72, 82); // #484852 active hover rim
+pub(crate) const BG_VOID: Color32 = Color32::from_rgb(6, 6, 7);       // #060607 main canvas
+pub(crate) const BG_RAIL: Color32 = Color32::from_rgb(10, 10, 12);    // #0A0A0C sidebar & caption bar
+pub(crate) const BG_STAGE: Color32 = Color32::from_rgb(9, 9, 11);     // #09090B hardware hero stage
+pub(crate) const BG_CARD: Color32 = Color32::from_rgb(15, 15, 18);    // #0F0F12 primary card surface
+pub(crate) const BG_TRACK: Color32 = Color32::from_rgb(22, 22, 26);   // #16161A inset tracks & controls
+pub(crate) const BG_HOVER: Color32 = Color32::from_rgb(31, 31, 37);   // #1F1F25 hover lift
+pub(crate) const BORDER_HAIR: Color32 = Color32::from_rgb(31, 31, 36);   // #1F1F24 hairline stroke
+pub(crate) const BORDER_SUB: Color32 = Color32::from_rgb(42, 42, 49);    // #2A2A31 subtle elevated stroke
+pub(crate) const BORDER_STRONG: Color32 = Color32::from_rgb(72, 72, 82); // #484852 active hover rim
 
-const INK_PURE: Color32 = Color32::from_rgb(255, 255, 255); // #FFFFFF inverted fills & primary data
-const INK_HIGH: Color32 = Color32::from_rgb(244, 244, 245); // #F4F4F5 headings & active text
-const INK_MID: Color32 = Color32::from_rgb(161, 161, 170);  // #A1A1AA secondary text
-const INK_DIM: Color32 = Color32::from_rgb(126, 126, 138);  // #7E7E8A quiet captions & eyebrows
-const INK_ON_LIGHT: Color32 = Color32::from_rgb(9, 9, 11);  // #09090B ink on pure white pills
-const ALERT_RED: Color32 = Color32::from_rgb(239, 68, 68);  // #EF4444 critical disconnect / low bat only
-const EMERALD: Color32 = Color32::from_rgb(74, 222, 128);   // #4ADE80 charging accent
+pub(crate) const INK_PURE: Color32 = Color32::from_rgb(255, 255, 255); // #FFFFFF inverted fills & primary data
+pub(crate) const INK_HIGH: Color32 = Color32::from_rgb(244, 244, 245); // #F4F4F5 headings & active text
+pub(crate) const INK_MID: Color32 = Color32::from_rgb(161, 161, 170);  // #A1A1AA secondary text
+pub(crate) const INK_DIM: Color32 = Color32::from_rgb(126, 126, 138);  // #7E7E8A quiet captions & eyebrows
+pub(crate) const INK_ON_LIGHT: Color32 = Color32::from_rgb(9, 9, 11);  // #09090B ink on pure white pills
+pub(crate) const ALERT_RED: Color32 = Color32::from_rgb(239, 68, 68);  // #EF4444 critical disconnect / low bat only
+pub(crate) const EMERALD: Color32 = Color32::from_rgb(74, 222, 128);   // #4ADE80 charging accent
 
 const STUDIO_MAX_WIDTH: f32 = 1160.0;
 
@@ -68,6 +73,22 @@ const FRIENDLY_BUTTON_NAMES: &[&str; 6] = &[
     "Side Forward",
     "DPI Button",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveDevice {
+    RobX,
+    Mouse,
+    Headset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RobXTab {
+    Rob3D,
+    Equalizer,
+    MicStudio,
+    AppMixer,
+    Engine,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -90,6 +111,7 @@ enum TransitionKind {
     UnpluggedToWireless(ConnectionKind),
     Disconnected,
     WokeUp,
+    LowBattery(Option<u8>),
 }
 
 struct StateTransition {
@@ -126,6 +148,7 @@ struct DongleLedRevert {
     brightness_pct: u8,
     effect: LedEffect,
     battery_mode: bool,
+    follow_dpi: bool,
     battery_colors: [[u8; 3]; 3],
     battery_brightness_pct: u8,
 }
@@ -209,8 +232,8 @@ pub struct FirmXApp {
     poll_last_sample: Instant,
 
     // Smooth UI animations & hardware transition effects
-    anim_clock: Instant,
-    tab_switched_at: Instant,
+    pub(crate) anim_clock: Instant,
+    tab_switched_at: Option<Instant>,
     had_first_snapshot: bool,
     state_transition: Option<StateTransition>,
     display_glow_rgb: [f32; 3],
@@ -223,12 +246,55 @@ pub struct FirmXApp {
     hdr_seq_at: Instant,
     row_heights: HashMap<&'static str, f32>,
 
+    // Multi-device state (RobX Audio Engine + Ajazz Mouse + Fantech WHG03P Headset)
+    pub(crate) active_device: ActiveDevice,
+    pub(crate) robx_tab: RobXTab,
+    pub(crate) hs_cmd_tx: Sender<HeadsetCommand>,
+    hs_evt_rx: Receiver<HeadsetEvent>,
+    pub(crate) hs_snap: HeadsetSnapshot,
+    pub(crate) hs_draft: HeadsetSettings,
+    hs_synced_once: bool,
+    pub(crate) boom_notice_dismissed: bool,
+    robx_output_menu_open: bool,
+    pub(crate) robx_eq_profiles_open: bool,
+    pub(crate) robx_new_profile_name: String,
+    pub(crate) robx_eq_selected_band: usize,
+    pub(crate) robx_eq_focused: bool,
+    pub(crate) robx_eq_edit_band: Option<usize>,
+    pub(crate) robx_eq_edit_text: String,
+    pub(crate) robx_eq_edit_just_opened: bool,
+    pub(crate) robx_eq_drag_grab_dy: f32,
+    pub(crate) robx_eq_drag_start_y: f32,
+    pub(crate) robx_eq_drag_moved: bool,
+    pub(crate) robx_eq_committed_gains: [f32; 10],
+    pub(crate) robx_eq_committed_preset: EqPreset,
+    pub(crate) robx_eq_committed_profile: Option<String>,
+    pub(crate) robx_pitch_drag_frac: f32,
+    pub(crate) rob3d_sweep_start: Option<Instant>,
+    pub(crate) rob3d_lr_sweep_start: Option<Instant>,
+    pub(crate) rob3d_ping_spk: Option<(u8, Instant)>,
+    pub(crate) rob3d_mute_spk: [Option<Instant>; 8],
+    pub(crate) robx_vol_editing: bool,
+    pub(crate) robx_vol_edit_text: String,
+    pub(crate) robx_vol_edit_just_opened: bool,
+    pub(crate) last_vol_sfx_at: Option<Instant>,
+    pub(crate) display_out_peak: f32,
+    pub(crate) display_mic_peak: f32,
+    pub(crate) display_spectrum: [f32; 10],
+    pub(crate) robx_toggle_grace_until: Option<Instant>,
+    pub(crate) display_app_peaks: HashMap<(u32, bool), f32>,
+    pub(crate) app_icon_cache: HashMap<String, Option<egui::TextureHandle>>,
+
     diag: SystemDiagnostics,
     update_state: UpdateState,
-    about_open: bool,
-    about_opened_at: Instant,
+    pub(crate) about_open: bool,
+    about_opened_at: Option<Instant>,
+    pub(crate) hotkeys_open: bool,
+    hotkeys_opened_at: Option<Instant>,
+    pub(crate) hotkey_capture_key: Option<String>,
     win_pointer: WinPointerSettings,
     win_pointer_client: Option<WinPointerClient>,
+    pending_tray_nav: Arc<Mutex<Option<(ActiveDevice, Option<RobXTab>)>>>,
     logs: VecDeque<PacketLogEntry>,
     toast: Option<Toast>,
 }
@@ -239,16 +305,21 @@ impl FirmXApp {
         apply_monochrome_theme(&cc.egui_ctx);
 
         let cmd_slot: Arc<OnceLock<Sender<UiCommand>>> = Arc::new(OnceLock::new());
+        let hs_cmd_slot: Arc<OnceLock<Sender<HeadsetCommand>>> = Arc::new(OnceLock::new());
         let tray_slot: Arc<OnceLock<TrayHandle>> = Arc::new(OnceLock::new());
         let quitting = Arc::new(AtomicBool::new(false));
+        let pending_tray_nav: Arc<Mutex<Option<(ActiveDevice, Option<RobXTab>)>>> =
+            Arc::new(Mutex::new(None));
 
         let cb_ctx = cc.egui_ctx.clone();
         let cb_cmd = Arc::clone(&cmd_slot);
+        let cb_hs_cmd = Arc::clone(&hs_cmd_slot);
         let cb_tray = Arc::clone(&tray_slot);
         let cb_quit = Arc::clone(&quitting);
+        let cb_nav = Arc::clone(&pending_tray_nav);
 
-        let tray = TrayHandle::spawn(move |action| match action {
-            TrayAction::ShowWindow => {
+        let tray = TrayHandle::spawn(move |action| {
+            let wake_window = || {
                 let was_min = is_own_window_minimized();
                 let was_max = is_own_window_maximized();
                 cb_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -262,37 +333,170 @@ impl FirmXApp {
                 show_own_window();
                 apply_dark_titlebar();
                 cb_ctx.request_repaint();
-            }
-            TrayAction::SetDongleLedOn(on) => {
-                if let Some(tx) = cb_cmd.get() {
-                    let _ = tx.send(UiCommand::SetDonglePower(on));
+            };
+            match action {
+                TrayAction::ShowWindow => {
+                    wake_window();
                 }
-            }
-            TrayAction::Refresh => {
-                if let Some(tx) = cb_cmd.get() {
-                    let _ = tx.send(UiCommand::RefreshAll);
+                TrayAction::OpenMouse => {
+                    if let Ok(mut g) = cb_nav.lock() {
+                        *g = Some((ActiveDevice::Mouse, None));
+                    }
+                    wake_window();
                 }
-            }
-            TrayAction::CheckUpdates => {
-                if let Some(tx) = cb_cmd.get() {
-                    let _ = tx.send(UiCommand::CheckForUpdates { from_tray: true });
+                TrayAction::OpenRobX => {
+                    if let Ok(mut g) = cb_nav.lock() {
+                        *g = Some((ActiveDevice::RobX, None));
+                    }
+                    wake_window();
                 }
-            }
-            TrayAction::Quit => {
-                cb_quit.store(true, Ordering::SeqCst);
-                if let Some(tx) = cb_cmd.get() {
-                    let _ = tx.send(UiCommand::Shutdown);
+                TrayAction::OpenRobXTab(idx) => {
+                    let tab = match idx {
+                        0 => RobXTab::Rob3D,
+                        1 => RobXTab::Equalizer,
+                        2 => RobXTab::MicStudio,
+                        3 => RobXTab::AppMixer,
+                        _ => RobXTab::Engine,
+                    };
+                    if let Ok(mut g) = cb_nav.lock() {
+                        *g = Some((ActiveDevice::RobX, Some(tab)));
+                    }
+                    wake_window();
                 }
-                if let Some(t) = cb_tray.get() {
-                    t.destroy();
+                TrayAction::SetDongleLedOn(on) => {
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::SetDonglePower(on));
+                    }
                 }
-                std::process::exit(0);
+                TrayAction::SetDongleModeFollowDpi => {
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::SetDongleFollowDpi {
+                            enabled: true,
+                            brightness_pct: 0,
+                        });
+                    }
+                }
+                TrayAction::SetDongleModeBattery => {
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::EnableDongleBatteryMode);
+                    }
+                }
+                TrayAction::SetMouseDpiStage(idx) => {
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::SetActiveDpi(idx));
+                    }
+                }
+                TrayAction::SetMousePollingHz(hz) => {
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::SetPollingHz(hz));
+                    }
+                }
+                TrayAction::ToggleHeadsetMute => {
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let _ = tx.send(HeadsetCommand::ToggleRenderMute);
+                    }
+                }
+                TrayAction::AdjustRenderVolume(delta) => {
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let _ = tx.send(HeadsetCommand::AdjustRenderVolume(delta));
+                    }
+                }
+                TrayAction::ToggleMicMute => {
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let _ = tx.send(HeadsetCommand::ToggleCaptureMute);
+                    }
+                }
+                TrayAction::CycleSurroundMode => {
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let _ = tx.send(HeadsetCommand::CycleSurroundMode);
+                    }
+                }
+                TrayAction::SetSurroundModeIdx(idx) => {
+                    let modes = crate::audio_dsp::SurroundMode::ALL;
+                    if let Some(&mode) = modes.get(idx as usize) {
+                        if let Some(tx) = cb_hs_cmd.get() {
+                            let _ = tx.send(HeadsetCommand::SetSurroundMode(mode));
+                        }
+                    }
+                }
+                TrayAction::ToggleRobxMaster => {
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let _ = tx.send(HeadsetCommand::ToggleMasterEnabled);
+                    }
+                }
+                TrayAction::ToggleRobxEq => {
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let _ = tx.send(HeadsetCommand::ToggleEqEnabled);
+                    }
+                }
+                TrayAction::SelectDspEngine(use_robx) => {
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let mode = if use_robx {
+                            DspEngineMode::RobX
+                        } else {
+                            DspEngineMode::Boom3D
+                        };
+                        let _ = tx.send(HeadsetCommand::SetDspEngine(mode));
+                    }
+                }
+                TrayAction::SelectOutputDevice(id) => {
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let _ = tx.send(HeadsetCommand::SelectRenderDevice(id));
+                    }
+                }
+                TrayAction::SelectEqProfile(name) => {
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let _ = tx.send(HeadsetCommand::SelectEqProfileByName(name));
+                    }
+                }
+                TrayAction::RefreshMouse => {
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::RefreshAll);
+                    }
+                }
+                TrayAction::Refresh => {
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::RefreshAll);
+                    }
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let _ = tx.send(HeadsetCommand::Refresh);
+                    }
+                }
+                TrayAction::CheckUpdates => {
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::CheckForUpdates { from_tray: true });
+                    }
+                }
+                TrayAction::Quit => {
+                    cb_quit.store(true, Ordering::SeqCst);
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::Shutdown);
+                    }
+                    if let Some(tx) = cb_hs_cmd.get() {
+                        let _ = tx.send(HeadsetCommand::Shutdown);
+                    }
+                    if let Some(t) = cb_tray.get() {
+                        t.destroy();
+                    }
+                    cb_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    cb_ctx.request_repaint();
+                    // Allow both workers time to flush receiver standby & stop WASAPI sidetone
+                    // even if the window is currently hidden to the system tray.
+                    let _ = std::thread::Builder::new()
+                        .name("firmx-quit-fallback".to_string())
+                        .spawn(|| {
+                            std::thread::sleep(Duration::from_millis(300));
+                            std::process::exit(0);
+                        });
+                }
             }
         });
         let _ = tray_slot.set(tray.clone());
 
         let (cmd_tx, evt_rx) = spawn_worker(cc.egui_ctx.clone(), tray.clone());
         let _ = cmd_slot.set(cmd_tx.clone());
+        let (hs_cmd_tx, hs_evt_rx) = spawn_headset_worker(cc.egui_ctx.clone(), tray.clone());
+        let _ = hs_cmd_slot.set(hs_cmd_tx.clone());
 
         let titlebar_styled = apply_dark_titlebar();
         if start_minimized {
@@ -334,7 +538,7 @@ impl FirmXApp {
             poll_history: VecDeque::with_capacity(64),
             poll_last_sample: Instant::now(),
             anim_clock: Instant::now(),
-            tab_switched_at: Instant::now() - Duration::from_secs(1),
+            tab_switched_at: None,
             had_first_snapshot: false,
             state_transition: None,
             display_glow_rgb: [255.0, 255.0, 255.0],
@@ -344,12 +548,53 @@ impl FirmXApp {
             hdr_seq: [0; 7],
             hdr_seq_at: Instant::now(),
             row_heights: HashMap::new(),
+            active_device: ActiveDevice::Mouse,
+            robx_tab: RobXTab::Rob3D,
+            hs_cmd_tx,
+            hs_evt_rx,
+            hs_snap: HeadsetSnapshot::default(),
+            hs_draft: HeadsetSettings::default(),
+            hs_synced_once: false,
+            boom_notice_dismissed: false,
+            robx_output_menu_open: false,
+            robx_eq_profiles_open: false,
+            robx_new_profile_name: String::new(),
+            robx_eq_selected_band: 0,
+            robx_eq_focused: false,
+            robx_eq_edit_band: None,
+            robx_eq_edit_text: String::new(),
+            robx_eq_edit_just_opened: false,
+            robx_eq_drag_grab_dy: 0.0,
+            robx_eq_drag_start_y: 0.0,
+            robx_eq_drag_moved: false,
+            robx_eq_committed_gains: [0.0; 10],
+            robx_eq_committed_preset: EqPreset::StudioFlat,
+            robx_eq_committed_profile: None,
+            robx_pitch_drag_frac: 0.0,
+            rob3d_sweep_start: None,
+            rob3d_lr_sweep_start: None,
+            rob3d_ping_spk: None,
+            rob3d_mute_spk: [None; 8],
+            robx_vol_editing: false,
+            robx_vol_edit_text: String::new(),
+            robx_vol_edit_just_opened: false,
+            last_vol_sfx_at: None,
+            display_out_peak: 0.0,
+            display_mic_peak: 0.0,
+            display_spectrum: [0.0; 10],
+            robx_toggle_grace_until: None,
+            display_app_peaks: HashMap::new(),
+            app_icon_cache: HashMap::new(),
             diag: SystemDiagnostics::default(),
             update_state: UpdateState::Idle,
             about_open: false,
-            about_opened_at: Instant::now() - Duration::from_secs(1),
+            about_opened_at: None,
+            hotkeys_open: false,
+            hotkeys_opened_at: None,
+            hotkey_capture_key: None,
             win_pointer: read_win_pointer_settings(),
             win_pointer_client: Some(WinPointerClient::spawn()),
+            pending_tray_nav,
             logs: VecDeque::with_capacity(120),
             toast: None,
         }
@@ -359,7 +604,7 @@ impl FirmXApp {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
+    pub(crate) fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
         let now = Instant::now();
         self.toast = Some(Toast {
             text: text.into(),
@@ -387,10 +632,14 @@ impl FirmXApp {
     }
 
     fn trigger_transition(&mut self, kind: TransitionKind) {
+        let dur = match kind {
+            TransitionKind::LowBattery(_) => Duration::from_millis(3400),
+            _ => Duration::from_millis(2600),
+        };
         self.state_transition = Some(StateTransition {
             kind,
             started: Instant::now(),
-            duration: Duration::from_millis(2600),
+            duration: dur,
         });
     }
 
@@ -518,7 +767,28 @@ impl FirmXApp {
             self.autostart = is_autostart_enabled();
         }
         self.tab = next;
-        self.tab_switched_at = Instant::now();
+        self.tab_switched_at = Some(Instant::now());
+    }
+
+    pub(crate) fn switch_device(&mut self, next: ActiveDevice) {
+        if self.active_device == next {
+            return;
+        }
+        if self.poll_test_active {
+            self.poll_test_active = false;
+            set_polling_meter_active(false);
+        }
+        self.commit_other_reverts(None);
+        self.active_device = next;
+        self.tab_switched_at = Some(Instant::now());
+    }
+
+    pub(crate) fn switch_robx_tab(&mut self, next: RobXTab) {
+        if self.robx_tab == next {
+            return;
+        }
+        self.robx_tab = next;
+        self.tab_switched_at = Some(Instant::now());
     }
 
     fn capture_dongle_revert(&mut self) {
@@ -533,6 +803,7 @@ impl FirmXApp {
                 brightness_pct: self.led_brightness_pct,
                 effect: self.led_effect,
                 battery_mode: self.snap.dongle_battery_mode,
+                follow_dpi: self.snap.dongle_follow_dpi,
                 battery_colors: self.dongle_bat_colors,
                 battery_brightness_pct: self.dongle_bat_bright_pct,
             });
@@ -676,6 +947,20 @@ impl FirmXApp {
         });
     }
 
+    /// Toggles Split X/Y DPI editing. When turned OFF while any stage still has `x != y`,
+    /// captures a DPI revert point, unifies `y = x` on all stages, and pushes to hardware
+    /// immediately so Apply persists unified X/Y and Cancel cleanly restores split values.
+    fn set_split_xy_dpi(&mut self, enabled: bool) {
+        self.split_xy_dpi = enabled;
+        if !enabled && self.draft.dpi_stages.iter().any(|st| st.x != st.y) {
+            self.capture_dpi_revert();
+            for st in &mut self.draft.dpi_stages {
+                st.y = st.x;
+            }
+            self.push_dpi_now();
+        }
+    }
+
     fn push_tracking_now(&self) {
         self.send(UiCommand::ApplyAdvParams {
             debounce_ms: self.draft.debounce_ms,
@@ -727,6 +1012,17 @@ impl FirmXApp {
     }
 
     fn drain_events(&mut self) {
+        let pending_nav = self
+            .pending_tray_nav
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((dev, tab_opt)) = pending_nav {
+            self.switch_device(dev);
+            if let Some(tab) = tab_opt {
+                self.switch_robx_tab(tab);
+            }
+        }
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
                 WorkerEvent::Snapshot(s) => {
@@ -735,8 +1031,11 @@ impl FirmXApp {
                         let was_connected = self.snap.receiver_connected;
                         let was_online = self.snap.mouse_online;
                         let prev_kind = self.snap.connection_kind;
+                        let was_low_alert = self.snap.low_battery_alert_active;
 
-                        if s.charging && !was_charging {
+                        if s.low_battery_alert_active && !was_low_alert {
+                            self.trigger_transition(TransitionKind::LowBattery(s.battery_pct));
+                        } else if s.charging && !was_charging {
                             self.trigger_transition(TransitionKind::ChargingStarted);
                         } else if !s.charging
                             && (was_charging || prev_kind == ConnectionKind::Wired)
@@ -772,6 +1071,9 @@ impl FirmXApp {
                         }
                     } else {
                         self.had_first_snapshot = true;
+                        if s.low_battery_alert_active {
+                            self.trigger_transition(TransitionKind::LowBattery(s.battery_pct));
+                        }
                     }
 
                     if s.has_4k_dongle_present
@@ -783,7 +1085,7 @@ impl FirmXApp {
                         self.dongle_bat_bright_pct = s.dongle_battery_brightness_pct;
                         if s.dongle_battery_mode {
                             self.led_effect = LedEffect::Battery;
-                        } else {
+                        } else if !s.dongle_follow_dpi {
                             let (hue, pct) = split_perceptual_brightness(s.dongle_led_rgb);
                             self.led_hue_rgb = hue;
                             self.led_brightness_pct = pct;
@@ -796,8 +1098,18 @@ impl FirmXApp {
                             || self.dongle_bat_picker_pending
                             || self.dpi_color_picker_pending;
                         if !interacting {
+                            let prev_hw_split = self
+                                .snap
+                                .config
+                                .as_ref()
+                                .is_some_and(|prev| prev.dpi_stages.iter().any(|st| st.x != st.y));
+                            let hw_split = cfg.dpi_stages.iter().any(|st| st.x != st.y);
                             self.draft = cfg.clone();
-                            self.split_xy_dpi = cfg.dpi_stages.iter().any(|st| st.x != st.y);
+                            if hw_split {
+                                self.split_xy_dpi = true;
+                            } else if self.snap.config.is_none() || prev_hw_split {
+                                self.split_xy_dpi = false;
+                            }
                         }
                     }
                     self.snap = *s;
@@ -813,13 +1125,130 @@ impl FirmXApp {
                 WorkerEvent::Toast { text, is_error } => self.show_toast(text, is_error),
             }
         }
+        while let Ok(evt) = self.hs_evt_rx.try_recv() {
+            match evt {
+                HeadsetEvent::Snapshot(s) => {
+                    if !self.hs_synced_once {
+                        self.hs_draft = s.settings.clone();
+                        self.robx_eq_committed_gains = s.settings.eq_gains_db;
+                        self.robx_eq_committed_preset = s.settings.eq_preset;
+                        self.robx_eq_committed_profile = s.settings.active_profile_name.clone();
+                        self.hs_synced_once = true;
+                    } else {
+                        let endpoint_switched = self.hs_snap.render_guid != s.render_guid;
+                        if self.hs_snap.settings.target_render_id != s.settings.target_render_id {
+                            // Keep draft output target synchronized when worker auto-follows WHG03P tri-mode switches or tray selection
+                            self.hs_draft.target_render_id = s.settings.target_render_id.clone();
+                        }
+                        let in_toggle_grace = self
+                            .robx_toggle_grace_until
+                            .is_some_and(|until| Instant::now() < until);
+                        if !in_toggle_grace {
+                            self.robx_toggle_grace_until = None;
+                            if self.hs_snap.settings.master_enabled != s.settings.master_enabled {
+                                self.hs_draft.master_enabled = s.settings.master_enabled;
+                            }
+                            if self.hs_snap.settings.dsp_engine != s.settings.dsp_engine {
+                                self.hs_draft.dsp_engine = s.settings.dsp_engine;
+                            }
+                            if self.hs_snap.settings.eq_enabled != s.settings.eq_enabled {
+                                self.hs_draft.eq_enabled = s.settings.eq_enabled;
+                            }
+                            if self.hs_snap.settings.surround_mode != s.settings.surround_mode {
+                                self.hs_draft.surround_mode = s.settings.surround_mode;
+                            }
+                        }
+                        if self.hs_snap.settings.per_device_profiles_enabled
+                            != s.settings.per_device_profiles_enabled
+                        {
+                            self.hs_draft.per_device_profiles_enabled =
+                                s.settings.per_device_profiles_enabled;
+                        }
+                        if self.hs_snap.settings.auto_switch_new_output
+                            != s.settings.auto_switch_new_output
+                        {
+                            self.hs_draft.auto_switch_new_output =
+                                s.settings.auto_switch_new_output;
+                        }
+                        if self.hotkey_capture_key.is_none()
+                            && self.hs_snap.settings.hotkeys != s.settings.hotkeys
+                        {
+                            self.hs_draft.hotkeys = s.settings.hotkeys.clone();
+                        }
+                        if self.hs_snap.settings.global_hotkeys_enabled
+                            != s.settings.global_hotkeys_enabled
+                        {
+                            self.hs_draft.global_hotkeys_enabled =
+                                s.settings.global_hotkeys_enabled;
+                        }
+                        if self.hs_snap.settings.device_profiles != s.settings.device_profiles {
+                            self.hs_draft.device_profiles = s.settings.device_profiles.clone();
+                        }
+                        if self.hs_snap.settings.custom_profiles != s.settings.custom_profiles {
+                            self.hs_draft.custom_profiles = s.settings.custom_profiles.clone();
+                        }
+                        if endpoint_switched {
+                            // Full per-device profile sync whenever the active output endpoint changes
+                            // so Studio FX, Rob3D controls, and EQ never bleed visually across devices.
+                            self.robx_toggle_grace_until = None;
+                            sync_hs_device_profile_fields(&mut self.hs_draft, &s.settings);
+                            self.robx_eq_committed_gains = s.settings.eq_gains_db;
+                            self.robx_eq_committed_preset = s.settings.eq_preset;
+                            self.robx_eq_committed_profile = s.settings.active_profile_name.clone();
+                            self.robx_eq_edit_band = None;
+                            self.robx_eq_drag_moved = false;
+                            self.rob3d_sweep_start = None;
+                            self.rob3d_lr_sweep_start = None;
+                            self.rob3d_ping_spk = None;
+                        } else {
+                            if !in_toggle_grace {
+                                sync_hs_changed_fx_fields(
+                                    &mut self.hs_draft,
+                                    &self.hs_snap.settings,
+                                    &s.settings,
+                                );
+                            }
+                            // Only overwrite EQ draft from worker snapshots when the user is NOT actively
+                            // dragging, editing, or holding unsaved live EQ adjustments!
+                            let eq_user_clean = !in_toggle_grace
+                                && self.robx_eq_edit_band.is_none()
+                                && !self.robx_eq_drag_moved
+                                && self.hs_draft.eq_preset == self.robx_eq_committed_preset
+                                && self.hs_draft.active_profile_name == self.robx_eq_committed_profile
+                                && (0..10).all(|i| {
+                                    (self.hs_draft.eq_gains_db[i] - self.robx_eq_committed_gains[i])
+                                        .abs()
+                                        < 0.01
+                                });
+                            if eq_user_clean
+                                && (self.hs_snap.settings.eq_preset != s.settings.eq_preset
+                                    || self.hs_snap.settings.active_profile_name
+                                        != s.settings.active_profile_name
+                                    || self.hs_snap.settings.eq_gains_db != s.settings.eq_gains_db)
+                            {
+                                self.hs_draft.eq_preset = s.settings.eq_preset;
+                                self.hs_draft.active_profile_name =
+                                    s.settings.active_profile_name.clone();
+                                self.hs_draft.eq_gains_db = s.settings.eq_gains_db;
+                                self.robx_eq_committed_gains = s.settings.eq_gains_db;
+                                self.robx_eq_committed_preset = s.settings.eq_preset;
+                                self.robx_eq_committed_profile =
+                                    s.settings.active_profile_name.clone();
+                            }
+                        }
+                    }
+                    self.hs_snap = *s;
+                }
+                HeadsetEvent::Toast { text, is_error } => self.show_toast(text, is_error),
+            }
+        }
     }
 
-    fn cached_row_h(&self, id: &'static str) -> f32 {
+    pub(crate) fn cached_row_h(&self, id: &'static str) -> f32 {
         self.row_heights.get(id).copied().unwrap_or(0.0)
     }
 
-    fn sync_row_height(&mut self, ctx: &egui::Context, id: &'static str, nat_left: f32, nat_right: f32) {
+    pub(crate) fn sync_row_height(&mut self, ctx: &egui::Context, id: &'static str, nat_left: f32, nat_right: f32) {
         let target = nat_left.max(nat_right);
         let prev = self.row_heights.get(id).copied().unwrap_or(0.0);
         if (target - prev).abs() > 1.0 {
@@ -844,6 +1273,356 @@ impl FirmXApp {
             n += 1;
         }
         n
+    }
+
+    // =========================================================================
+    // Slim 64 px Obsidian Left Device Rail (Logo + Mouse + WHG03P + Version)
+    // =========================================================================
+    fn ui_device_rail(&mut self, ctx: &egui::Context) {
+        let frame = Frame::NONE.fill(BG_RAIL).inner_margin(Margin::ZERO);
+        let t_anim = self.anim_clock.elapsed().as_secs_f32();
+        let active_dpi_rgb = self
+            .snap
+            .config
+            .as_ref()
+            .map(|c| c.dpi_stages[c.dpi_active.min(5) as usize].color);
+        let live_led_level = self.mouse_led_live_level(t_anim);
+        let mouse_is_full = self.snap.battery_pct == Some(100);
+        let mouse_charging_active = self.snap.charging && !mouse_is_full;
+        let mouse_low_bat = self.snap.receiver_connected
+            && !self.snap.charging
+            && (self.snap.low_battery_alert_active
+                || (self.snap.low_battery_threshold > 0
+                    && self
+                        .snap
+                        .battery_pct
+                        .is_some_and(|p| p <= self.snap.low_battery_threshold)));
+        let hs_low_bat = self.hs_snap.connected
+            && self.hs_snap.link_mode == HeadsetLinkMode::Bluetooth
+            && self.hs_snap.battery_pct.is_some_and(|p| p <= 20);
+        let blink_pulse = 0.22 + 0.78 * (0.5 + 0.5 * (t_anim * std::f32::consts::TAU / 1.15).cos());
+        let blink_red = Color32::from_rgba_unmultiplied(
+            ALERT_RED.r(),
+            ALERT_RED.g(),
+            ALERT_RED.b(),
+            (255.0 * blink_pulse).round() as u8,
+        );
+
+        let robx_ready_top = self.hs_snap.eq_apo.ready_for_render();
+        let robx_muted_top = self.hs_snap.render_muted;
+        let robx_live_top = robx_ready_top && self.hs_draft.master_enabled && !robx_muted_top;
+
+        // Top-Left FirmX Logo Detail (Option A: Tinted X Core) follows the active device!
+        let mouse_led_col = if mouse_charging_active {
+            Some(ALERT_RED)
+        } else if mouse_low_bat {
+            Some(ALERT_RED)
+        } else if self.snap.receiver_connected && self.snap.mouse_online {
+            let c = active_dpi_rgb.unwrap_or([255, 255, 255]);
+            Some(Color32::from_rgb(c[0], c[1], c[2]))
+        } else {
+            None
+        };
+        let mouse_led_glow = if mouse_charging_active {
+            0.96
+        } else if mouse_low_bat {
+            blink_pulse
+        } else if self.snap.receiver_connected && self.snap.mouse_online {
+            live_led_level
+        } else {
+            0.0
+        };
+        let (badge_led_col, badge_led_glow) = match self.active_device {
+            ActiveDevice::Mouse => (mouse_led_col, mouse_led_glow),
+            ActiveDevice::Headset => {
+                if !self.hs_snap.connected {
+                    (None, 0.0)
+                } else if self.hs_snap.link_mode == HeadsetLinkMode::WiredUsb {
+                    (Some(ALERT_RED), 0.94)
+                } else if hs_low_bat {
+                    (Some(ALERT_RED), blink_pulse)
+                } else if self.hs_snap.link_mode == HeadsetLinkMode::Bluetooth {
+                    (Some(Color32::from_rgb(96, 165, 250)), 0.88)
+                } else {
+                    // Matches WHG03P physical green 2.4GHz wireless LED
+                    (Some(EMERALD), 0.86)
+                }
+            }
+            ActiveDevice::RobX => {
+                if !robx_ready_top {
+                    (Some(Color32::from_rgb(245, 158, 11)), 0.88)
+                } else if robx_muted_top {
+                    (Some(ALERT_RED), 0.78)
+                } else if robx_live_top {
+                    // Visibly breathes & glows with live bass + treble energy from RobX_DSP
+                    let sp = &self.display_spectrum;
+                    let has_spec = self.display_out_peak > 0.002 && sp.iter().any(|&v| v > 0.01);
+                    let reactive = if has_spec {
+                        let bass = sp[0] * 0.45 + sp[1] * 0.40 + sp[2] * 0.15;
+                        let treble = sp[7] * 0.45 + sp[8] * 0.35 + sp[9] * 0.20;
+                        ((bass * 0.65 + treble * 0.35) * 1.48).clamp(0.0, 1.0).powf(0.75)
+                    } else {
+                        (self.display_out_peak * 1.45).clamp(0.0, 1.0).powf(0.72)
+                    };
+                    (Some(INK_PURE), (0.14 + 0.86 * reactive).clamp(0.0, 1.0))
+                } else {
+                    (None, 0.0)
+                }
+            }
+        };
+
+        egui::SidePanel::left("firmx_device_rail")
+            .exact_width(64.0)
+            .resizable(false)
+            .frame(frame)
+            .show(ctx, |ui| {
+                let full = ui.max_rect();
+                ui.painter().line_segment(
+                    [pos2(full.right(), full.top()), pos2(full.right(), full.bottom())],
+                    Stroke::new(1.0_f32, BORDER_HAIR),
+                );
+
+                // Top FirmX badge (easter egg preserved!)
+                let badge_rect = Rect::from_center_size(
+                    pos2(full.center().x, full.top() + 32.0),
+                    vec2(40.0, 40.0),
+                );
+                logo::draw_firmx_logo_badge(ui.painter(), badge_rect, badge_led_col, badge_led_glow);
+                let badge_resp = ui.interact(badge_rect, ui.id().with("fx_b_hdr"), Sense::click());
+                if badge_resp.clicked() {
+                    self.record_hdr_tap(0x11);
+                }
+
+                // Hairline divider aligned with Tier 1 bottom
+                ui.painter().line_segment(
+                    [pos2(full.left() + 12.0, full.top() + 64.0), pos2(full.right() - 12.0, full.top() + 64.0)],
+                    Stroke::new(1.0_f32, Color32::from_rgb(24, 24, 30)),
+                );
+
+                // 1) Software Audio Engine: RobX (animated spatial waveform emblem)
+                let robx_ready = self.hs_snap.eq_apo.ready_for_render();
+                let robx_muted = self.hs_snap.render_muted;
+                let robx_live = robx_ready && self.hs_draft.master_enabled && !robx_muted;
+                let robx_peak = self.display_out_peak;
+                let robx_selected = self.active_device == ActiveDevice::RobX;
+                // Sidebar Status Colors (Option B: Recommended Balanced)
+                // White = active/2.4G, Red = charging, Blinking Red = low bat, Blue = BT, Amber = setup, Dim = muted/offline
+                let robx_dot = if !robx_ready {
+                    Color32::from_rgb(245, 158, 11)
+                } else if robx_muted || !self.hs_draft.master_enabled {
+                    INK_DIM
+                } else {
+                    INK_PURE
+                };
+                let robx_rect = Rect::from_center_size(
+                    pos2(full.center().x, full.top() + 102.0),
+                    vec2(48.0, 54.0),
+                );
+                if rail_device_button(
+                    ui,
+                    "rail_robx",
+                    robx_rect,
+                    robx_selected,
+                    robx_dot,
+                    "RobX",
+                    if robx_ready {
+                        if self.hs_draft.dsp_engine == DspEngineMode::RobX {
+                            "RobX Audio Engine (RobX Engine · Rob3D · Equalizer · Mic Studio · App Mixer)"
+                        } else {
+                            "RobX Audio Engine (Boom3D Engine · Rob3D · Equalizer · Mic Studio · App Mixer)"
+                        }
+                    } else {
+                        "RobX Audio Engine (Setup Required: Click Install RobX Engine)"
+                    },
+                    move |p, c, col| {
+                        draw_icon_robx_animated(
+                            p,
+                            c,
+                            col,
+                            t_anim,
+                            robx_peak,
+                            robx_live,
+                            robx_muted,
+                            !robx_ready,
+                            robx_selected,
+                        );
+                    },
+                )
+                .clicked()
+                {
+                    self.switch_device(ActiveDevice::RobX);
+                }
+
+                // Crisp horizontal separator between RobX Audio Engine and Hardware Peripherals
+                let sep_y = full.top() + 141.0;
+                ui.painter().line_segment(
+                    [pos2(full.left() + 10.0, sep_y), pos2(full.right() - 10.0, sep_y)],
+                    Stroke::new(1.0_f32, BORDER_SUB),
+                );
+
+                // 2) Peripheral: Ajazz AJ139 Pro 4K Mouse (using real 2D AJ139 blueprint vector!)
+                let mouse_caption = if !self.snap.receiver_connected {
+                    "--".to_string()
+                } else if let Some(p) = self.snap.battery_pct {
+                    format!("{p}%")
+                } else {
+                    "4K".to_string()
+                };
+                let mouse_dot = if !self.snap.receiver_connected {
+                    INK_DIM
+                } else if mouse_low_bat {
+                    blink_red
+                } else if mouse_charging_active {
+                    ALERT_RED
+                } else if self.snap.mouse_online {
+                    INK_PURE
+                } else {
+                    INK_DIM
+                };
+                let m_selected = self.active_device == ActiveDevice::Mouse;
+                let m_led_col = if self.snap.receiver_connected && self.snap.mouse_online {
+                    Some(mouse_led_col.unwrap_or(EMERALD))
+                } else {
+                    None
+                };
+                let m_led_glow = if self.snap.receiver_connected && self.snap.mouse_online {
+                    mouse_led_glow.max(0.75)
+                } else {
+                    0.0
+                };
+                let m_rect = Rect::from_center_size(
+                    pos2(full.center().x, full.top() + 180.0),
+                    vec2(48.0, 58.0),
+                );
+                if rail_device_button(
+                    ui,
+                    "rail_mouse",
+                    m_rect,
+                    m_selected,
+                    mouse_dot,
+                    &mouse_caption,
+                    if self.snap.receiver_connected {
+                        "Ajazz AJ139 Pro 4K"
+                    } else {
+                        "Ajazz AJ139 Pro 4K (Unplugged)"
+                    },
+                    move |p, c, _| {
+                        let icon_area = Rect::from_center_size(pos2(c.x, c.y + 1.0), vec2(26.0, 27.0));
+                        logo::draw_aj139_blueprint(p, icon_area, m_led_col, m_led_glow, m_selected);
+                    },
+                )
+                .clicked()
+                {
+                    self.switch_device(ActiveDevice::Mouse);
+                }
+
+                // 3) Peripheral: Fantech Studio Pro WHG03P Headset (using real 2D WHG03P vector!)
+                let hs_caption = if !self.hs_snap.connected {
+                    "--".to_string()
+                } else if let Some(bp) = self.hs_snap.battery_pct {
+                    format!("{bp}%")
+                } else if self.hs_snap.link_mode == HeadsetLinkMode::WiredUsb {
+                    "USB".to_string()
+                } else {
+                    self.hs_snap.link_mode.short_tag().to_string()
+                };
+                let hs_dot = if !self.hs_snap.connected {
+                    INK_DIM
+                } else if hs_low_bat {
+                    blink_red
+                } else if self.hs_snap.link_mode == HeadsetLinkMode::WiredUsb {
+                    ALERT_RED
+                } else if self.hs_snap.link_mode == HeadsetLinkMode::Bluetooth {
+                    Color32::from_rgb(96, 165, 250)
+                } else {
+                    INK_PURE
+                };
+                let h_selected = self.active_device == ActiveDevice::Headset;
+                let h_led_col = if !self.hs_snap.connected {
+                    None
+                } else {
+                    match self.hs_snap.link_mode {
+                        HeadsetLinkMode::WiredUsb => Some(Color32::from_rgb(248, 113, 113)),
+                        HeadsetLinkMode::Wireless24G => Some(EMERALD),
+                        HeadsetLinkMode::Bluetooth => Some(Color32::from_rgb(96, 165, 250)),
+                        HeadsetLinkMode::Disconnected => None,
+                    }
+                };
+                let h_led_glow = if self.hs_snap.connected { 0.92 } else { 0.0 };
+                let h_rect = Rect::from_center_size(
+                    pos2(full.center().x, full.top() + 246.0),
+                    vec2(48.0, 58.0),
+                );
+                if rail_device_button(
+                    ui,
+                    "rail_headset",
+                    h_rect,
+                    h_selected,
+                    hs_dot,
+                    &hs_caption,
+                    if self.hs_snap.connected {
+                        "Fantech Studio Pro WHG03P"
+                    } else {
+                        "Fantech Studio Pro WHG03P (Unplugged)"
+                    },
+                    move |p, c, _| {
+                        let icon_area = Rect::from_center_size(pos2(c.x, c.y + 1.0), vec2(26.0, 27.0));
+                        logo::draw_whg03p_blueprint(p, icon_area, h_led_col, h_led_glow, h_selected);
+                    },
+                )
+                .clicked()
+                {
+                    self.switch_device(ActiveDevice::Headset);
+                }
+
+                // Bottom version pill -> About FirmX modal
+                let update_avail = matches!(self.update_state, UpdateState::Available { .. });
+                let ver_rect = Rect::from_center_size(
+                    pos2(full.center().x, full.bottom() - 21.0),
+                    vec2(46.0, 20.0),
+                );
+                let ver_resp = ui.interact(ver_rect, ui.id().with("fx_ver_about"), Sense::click());
+                let vh = ver_resp.hovered();
+                let vp = ui.painter();
+                vp.rect_filled(ver_rect, CornerRadius::same(6), if vh { BG_HOVER } else { BG_TRACK });
+                vp.rect_stroke(
+                    ver_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(
+                        1.0_f32,
+                        if vh {
+                            BORDER_STRONG
+                        } else if update_avail {
+                            Color32::from_rgb(134, 96, 40)
+                        } else {
+                            BORDER_SUB
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                vp.text(
+                    ver_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    APP_VERSION,
+                    font_med(9.2),
+                    if vh { INK_PURE } else { INK_MID },
+                );
+                if update_avail {
+                    vp.circle_filled(
+                        pos2(ver_rect.right() - 4.0, ver_rect.top() + 4.0),
+                        2.5,
+                        Color32::from_rgb(252, 211, 77),
+                    );
+                }
+                if ver_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("About FirmX & check for updates")
+                    .clicked()
+                {
+                    self.about_open = !self.about_open;
+                    self.about_opened_at = Some(Instant::now());
+                }
+            });
     }
 
     // =========================================================================
@@ -872,7 +1651,7 @@ impl FirmXApp {
                 let t_anim = self.anim_clock.elapsed().as_secs_f32();
                 let issues = self.issue_count();
 
-                // ---------- TIER 1 (64 px): Pixel-Aligned Brand Left · 3 Equal 50 px Cards Right ----------
+                // ---------- TIER 1 (64 px): Device Brand Left · 3 Equal 50 px Cards Right ----------
                 let tier1_h = 64.0_f32;
                 let tier1_full =
                     ui.allocate_exact_size(vec2(outer_w, tier1_h), Sense::hover()).0;
@@ -882,107 +1661,1273 @@ impl FirmXApp {
                 );
                 let cy = tier1_rect.center().y;
 
-                // Left: AJ139 Pro 4K blueprint badge + pixel-centered brand/status text
-                let active_dpi_rgb = self
-                    .snap
-                    .config
-                    .as_ref()
-                    .map(|c| c.dpi_stages[c.dpi_active.min(5) as usize].color);
-                let live_led_level = self.mouse_led_live_level(t_anim);
-                let (badge_led_col, badge_led_glow) = if self.snap.charging {
-                    (Some(ALERT_RED), 0.96)
-                } else if self.snap.receiver_connected && self.snap.mouse_online {
-                    let c = active_dpi_rgb.unwrap_or([255, 255, 255]);
-                    (Some(Color32::from_rgb(c[0], c[1], c[2])), live_led_level)
-                } else {
-                    (None, 0.0)
-                };
+                if self.active_device == ActiveDevice::RobX {
+                    let p = ui.painter();
+                    // Option B: Exact Tier 1 parity with AJ139 Pro & WHG03P - bare `RobX` when healthy,
+                    // single sleek clickable pill ONLY when attention is needed!
+                    let row1_y = cy - 8.5;
+                    let row2_y = cy + 10.5;
+                    let name_g = p.layout_no_wrap("RobX".to_string(), font_semi(15.2), INK_PURE);
+                    let name_w = name_g.size().x;
+                    p.galley(
+                        pos2(tier1_rect.left(), row1_y - name_g.size().y * 0.5),
+                        name_g,
+                        INK_PURE,
+                    );
 
-                let p = ui.painter();
-                let badge_rect = Rect::from_center_size(
-                    pos2(tier1_rect.left() + 20.0, cy),
-                    vec2(40.0, 40.0),
-                );
-                logo::draw_firmx_logo_badge(p, badge_rect, badge_led_col, badge_led_glow);
-                let badge_resp = ui.interact(badge_rect, ui.id().with("fx_b_hdr"), Sense::click());
-                if badge_resp.clicked() {
-                    self.record_hdr_tap(0x11);
+                    let apo_installed = self.hs_snap.eq_apo.installed;
+                    let apo_ready = self.hs_snap.eq_apo.ready_for_render();
+                    let boom_conflict =
+                        self.hs_snap.boom_audio_present && !self.boom_notice_dismissed;
+                    let has_output = self.hs_snap.robx_has_output;
+                    let m_on = self.hs_draft.master_enabled;
+
+                    let attn_pill = if !apo_installed {
+                        Some((
+                            "NOT INSTALLED",
+                            Color32::from_rgb(30, 24, 16),
+                            Color32::from_rgb(76, 58, 30),
+                            Color32::from_rgb(252, 211, 77),
+                            "RobX Audio Engine is unavailable until Equalizer APO is installed (click to open Engine)",
+                            true,
+                        ))
+                    } else if !apo_ready {
+                        Some((
+                            "SETUP REQUIRED",
+                            Color32::from_rgb(30, 24, 16),
+                            Color32::from_rgb(76, 58, 30),
+                            Color32::from_rgb(252, 211, 77),
+                            "Attach Equalizer APO to your playback device (click to open Engine)",
+                            true,
+                        ))
+                    } else if boom_conflict {
+                        Some((
+                            "CONFLICT",
+                            Color32::from_rgb(38, 18, 21),
+                            Color32::from_rgb(92, 38, 44),
+                            ALERT_RED,
+                            "Boom 3D virtual audio driver detected (click to open Engine & resolve)",
+                            true,
+                        ))
+                    } else if !has_output {
+                        Some((
+                            "NO OUTPUT",
+                            Color32::from_rgb(38, 18, 21),
+                            Color32::from_rgb(92, 38, 44),
+                            ALERT_RED,
+                            "No active playback device selected",
+                            true,
+                        ))
+                    } else if !m_on {
+                        Some((
+                            "BYPASS",
+                            BG_TRACK,
+                            BORDER_SUB,
+                            INK_DIM,
+                            "RobX Audio Engine is bypassed (click to re-enable)",
+                            false,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    if let Some((pill_txt, pill_bg, pill_border, pill_fg, pill_tip, open_engine)) =
+                        attn_pill
+                    {
+                        let p_font = font_semi(8.2);
+                        let p_tw = ui
+                            .painter()
+                            .layout_no_wrap(pill_txt.to_string(), p_font.clone(), pill_fg)
+                            .size()
+                            .x;
+                        let pwr_rect = Rect::from_min_size(
+                            pos2(tier1_rect.left() + name_w + 9.0, row1_y - 8.5),
+                            vec2((p_tw + 14.0).max(54.0), 17.0),
+                        );
+                        let pwr_resp =
+                            ui.interact(pwr_rect, ui.id().with("robx_master_hdr"), Sense::click());
+                        let hp_p = ui.painter();
+                        hp_p.rect_filled(pwr_rect, CornerRadius::same(5), pill_bg);
+                        hp_p.rect_stroke(
+                            pwr_rect,
+                            CornerRadius::same(5),
+                            Stroke::new(1.0_f32, pill_border),
+                            StrokeKind::Inside,
+                        );
+                        let p_off = optical_text_offset_y(hp_p, &p_font);
+                        let pg = hp_p.layout_no_wrap(pill_txt.to_string(), p_font, pill_fg);
+                        hp_p.galley(
+                            pos2(pwr_rect.center().x - pg.size().x * 0.5, pwr_rect.center().y - p_off),
+                            pg,
+                            pill_fg,
+                        );
+                        if pwr_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(pill_tip)
+                            .clicked()
+                        {
+                            if open_engine {
+                                self.switch_robx_tab(RobXTab::Engine);
+                            } else {
+                                self.hs_draft.master_enabled = true;
+                                self.push_hs_dsp(false);
+                            }
+                        }
+                    }
+
+                    // Clean, airy status subtitle on Row 2 (identical vertical rhythm & monochrome dot)
+                    let dot_c = pos2(tier1_rect.left() + 4.0, row2_y);
+                    let p = ui.painter();
+                    let dev_sub = if !apo_installed {
+                        p.circle_filled(dot_c, 4.4, Color32::from_rgba_unmultiplied(252, 211, 77, 42));
+                        p.circle_filled(dot_c, 2.8, Color32::from_rgb(252, 211, 77));
+                        "Setup required · Install RobX Engine to unlock DSP".to_string()
+                    } else if !apo_ready {
+                        p.circle_filled(dot_c, 4.4, Color32::from_rgba_unmultiplied(252, 211, 77, 42));
+                        p.circle_filled(dot_c, 2.8, Color32::from_rgb(252, 211, 77));
+                        "Setup required · Attach your playback device".to_string()
+                    } else if boom_conflict {
+                        p.circle_filled(dot_c, 4.4, Color32::from_rgba_unmultiplied(248, 113, 113, 44));
+                        p.circle_filled(dot_c, 2.8, ALERT_RED);
+                        "Boom 3D driver detected · Uninstall for clean audio".to_string()
+                    } else if !has_output || self.hs_snap.render_name.is_empty() {
+                        p.circle_filled(dot_c, 4.4, Color32::from_rgba_unmultiplied(248, 113, 113, 44));
+                        p.circle_filled(dot_c, 2.8, ALERT_RED);
+                        "No active playback device selected".to_string()
+                    } else if !m_on {
+                        p.circle_stroke(dot_c, 2.8, Stroke::new(1.3_f32, INK_DIM));
+                        "Audio Engine · Bypassed · Click pill to enable".to_string()
+                    } else {
+                        p.circle_filled(dot_c, 4.4, Color32::from_white_alpha(32));
+                        p.circle_filled(dot_c, 2.7, INK_PURE);
+                        let short = if self.hs_snap.render_name.chars().count() > 36 {
+                            format!(
+                                "{}...",
+                                self.hs_snap.render_name.chars().take(34).collect::<String>()
+                            )
+                        } else {
+                            self.hs_snap.render_name.clone()
+                        };
+                        format!(
+                            "Audio Engine · {short} · {:.0} kHz",
+                            self.hs_snap.sample_rate_hz as f32 / 1000.0
+                        )
+                    };
+                    let sg_max_w = (tier1_rect.width() - (if tier1_rect.width() < 940.0 { 514.0 } else { 560.0 })).max(120.0);
+                    let dev_sub_fit = fit_text_to_width(p, &dev_sub, font_reg(11.2), sg_max_w);
+                    let sg = p.layout_no_wrap(dev_sub_fit, font_reg(11.2), INK_MID);
+                    p.galley(
+                        pos2(tier1_rect.left() + 14.0, row2_y - sg.size().y * 0.5),
+                        sg,
+                        INK_MID,
+                    );
+
+                    // Option A topbar + Option B1 (Twin Vector Split): [ROB3D | EQ] | [MIC] | [Output Device + Mute + Fader]
+                    // Text sizes match Mouse & WHG03P top cards (8.8 pt eyebrow labels, 14.5 pt primary values).
+                    let card_h = 50.0_f32;
+                    let wide_hud = tier1_rect.width() >= 960.0;
+                    let narrow_hud = tier1_rect.width() < 780.0;
+                    let w1 = if wide_hud {
+                        318.0_f32
+                    } else if narrow_hud {
+                        182.0_f32
+                    } else {
+                        246.0_f32
+                    };
+                    let w2 = if wide_hud {
+                        148.0_f32
+                    } else if narrow_hud {
+                        114.0_f32
+                    } else {
+                        130.0_f32
+                    };
+                    let w3 = if wide_hud {
+                        248.0_f32
+                    } else if narrow_hud {
+                        184.0_f32
+                    } else {
+                        208.0_f32
+                    };
+                    let card_top = cy - card_h * 0.5;
+                    let r3 = Rect::from_min_size(pos2(tier1_rect.right() - w3, card_top), vec2(w3, card_h));
+                    let r2 = Rect::from_min_size(pos2(r3.left() - w2, card_top), vec2(w2, card_h));
+                    let r1 = Rect::from_min_size(pos2(r2.left() - w1, card_top), vec2(w1, card_h));
+                    let r1_split_x = if wide_hud {
+                        r1.left() + 162.0
+                    } else if narrow_hud {
+                        r1.left() + 128.0
+                    } else {
+                        r1.left() + 128.0
+                    };
+                    let r1_l = Rect::from_min_max(r1.min, pos2(r1_split_x, r1.bottom()));
+                    let r1_r = Rect::from_min_max(pos2(r1_split_x, r1.top()), r1.max);
+                    let hud_rect = Rect::from_min_max(r1.min, r3.max);
+                    telemetry_rects = [r1, r2, r3];
+
+                    let c1_l_resp = ui.interact(r1_l, ui.id().with("robx_hud_3d"), Sense::click());
+                    let c1_r_resp = ui.interact(r1_r, ui.id().with("robx_hud_eq"), Sense::click());
+                    let c2_resp = ui.interact(r2, ui.id().with("robx_hud_mic"), Sense::click());
+
+                    // Split Output Cell (r3): top band = Device Selector dropdown, bottom band = Mute + Volume Slider
+                    let render_devices = self.hs_snap.render_devices.clone();
+                    let (raw_dev_name, mode_hint) = match self.hs_draft.target_render_id.as_deref() {
+                        None => {
+                            if self.hs_snap.render_name.is_empty() {
+                                ("Windows Default".to_string(), None)
+                            } else {
+                                let hint = self
+                                    .hs_snap
+                                    .render_guid
+                                    .as_deref()
+                                    .and_then(|gid| render_devices.iter().find(|d| d.id == gid))
+                                    .map(|d| d.mode);
+                                (self.hs_snap.render_name.clone(), hint)
+                            }
+                        }
+                        Some(id) => render_devices
+                            .iter()
+                            .find(|d| d.id == id)
+                            .map(|d| (d.name.clone(), Some(d.mode)))
+                            .unwrap_or_else(|| ("Selected (Offline)".to_string(), None)),
+                    };
+                    let friendly_dev = friendly_output_device_name(&raw_dev_name, mode_hint);
+                    let has_out = self.hs_snap.robx_has_output;
+                    let out_muted = self.hs_snap.render_muted;
+
+                    let dev_row_r = Rect::from_min_max(
+                        pos2(r3.left() + 2.0, r3.top() + 2.0),
+                        pos2(r3.right() - 2.0, cy - 1.0),
+                    );
+                    let spk_btn_r = Rect::from_min_max(
+                        pos2(r3.left() + 8.0, cy - 1.0),
+                        pos2(r3.left() + 30.0, r3.bottom() - 2.0),
+                    );
+                    let num_w = 24.0_f32;
+                    let sld_r = Rect::from_min_max(
+                        pos2(spk_btn_r.right() + 2.0, cy - 1.0),
+                        pos2(r3.right() - num_w - 11.0, r3.bottom() - 2.0),
+                    );
+
+                    let pill_resp = ui
+                        .interact(dev_row_r, ui.id().with("robx_out_pill_btn"), Sense::click())
+                        .on_hover_text(format!(
+                            "{raw_dev_name}\nWindows Default · {:.0} kHz · {}ch\nClick to switch playback output",
+                            self.hs_snap.sample_rate_hz as f32 / 1000.0,
+                            self.hs_snap.channels
+                        ));
+                    let spk_resp = ui
+                        .interact(spk_btn_r, ui.id().with("robx_top_vol_mute"), Sense::click())
+                        .on_hover_text(if out_muted { "Unmute playback output" } else { "Mute playback output" });
+                    let sld_resp = ui
+                        .interact(sld_r, ui.id().with("robx_top_vol_sld"), Sense::click_and_drag())
+                        .on_hover_text("Drag or scroll to adjust output volume");
+
+                    if c1_l_resp.hovered()
+                        || c1_r_resp.hovered()
+                        || c2_resp.hovered()
+                        || pill_resp.hovered()
+                        || (has_out && (spk_resp.hovered() || sld_resp.hovered() || sld_resp.dragged()))
+                    {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+
+                    let track_l = sld_r.left() + 4.0;
+                    let track_r = (sld_r.right() - 4.0).max(track_l + 8.0);
+                    if has_out && (sld_resp.dragged() || sld_resp.clicked()) {
+                        if let Some(pos) = sld_resp.interact_pointer_pos() {
+                            let frac = ((pos.x - track_l) / (track_r - track_l)).clamp(0.0, 1.0);
+                            let next_v = (frac * 100.0).round() as u8;
+                            let prev_v = self.hs_snap.render_vol_pct;
+                            if next_v != prev_v {
+                                self.emit_volume_sfx(prev_v, next_v);
+                                self.hs_snap.render_vol_pct = next_v;
+                                self.send_hs(HeadsetCommand::SetRenderVolume(next_v as f32 / 100.0));
+                            }
+                            if out_muted && next_v > 0 {
+                                self.hs_snap.render_muted = false;
+                                self.send_hs(HeadsetCommand::SetRenderMute(false));
+                            }
+                        }
+                    }
+                    if has_out && (sld_resp.hovered() || spk_resp.hovered() || pill_resp.hovered()) {
+                        let dy = ctx.input(|i| i.raw_scroll_delta.y);
+                        if dy.abs() > 0.1 {
+                            let step: i16 = if dy > 0.0 { 2 } else { -2 };
+                            let prev_v = self.hs_snap.render_vol_pct;
+                            let next_v = (prev_v as i16 + step).clamp(0, 100) as u8;
+                            if next_v != prev_v {
+                                self.emit_volume_sfx(prev_v, next_v);
+                                self.hs_snap.render_vol_pct = next_v;
+                                self.send_hs(HeadsetCommand::SetRenderVolume(next_v as f32 / 100.0));
+                            }
+                        }
+                    }
+                    if has_out && spk_resp.clicked() {
+                        self.send_hs(HeadsetCommand::ToggleRenderMute);
+                    }
+                    if pill_resp.clicked() {
+                        self.robx_output_menu_open = !self.robx_output_menu_open;
+                    }
+
+                    let h1l = ctx.animate_bool_responsive(ui.id().with("robx_h1l"), c1_l_resp.hovered());
+                    let h1r = ctx.animate_bool_responsive(ui.id().with("robx_h1r"), c1_r_resp.hovered());
+                    let h2 = ctx.animate_bool_responsive(ui.id().with("robx_h2"), c2_resp.hovered());
+                    let phov = ctx.animate_bool_responsive(
+                        ui.id().with("robx_out_pill_hov"),
+                        pill_resp.hovered() || self.robx_output_menu_open,
+                    );
+                    let fhov = ctx.animate_bool_responsive(
+                        ui.id().with("robx_top_vol_hov"),
+                        spk_resp.hovered() || sld_resp.hovered() || sld_resp.dragged(),
+                    );
+
+                    let rob3d_live = apo_ready
+                        && self.hs_draft.master_enabled
+                        && self.hs_draft.surround_mode != crate::audio_dsp::SurroundMode::Off;
+                    let hud_border = if !apo_ready {
+                        Color32::from_rgba_unmultiplied(252, 211, 77, 74)
+                    } else if self.robx_output_menu_open {
+                        BORDER_STRONG
+                    } else if rob3d_live {
+                        Color32::from_white_alpha(68)
+                    } else {
+                        BORDER_SUB
+                    };
+
+                    {
+                        let hp = ui.painter();
+                        hp.rect_filled(hud_rect.translate(vec2(0.0, 2.0)), CornerRadius::same(13), Color32::from_black_alpha(52));
+                        hp.rect_filled(hud_rect, CornerRadius::same(13), BG_CARD);
+                        if h1l > 0.01 {
+                            hp.rect_filled(
+                                r1_l.shrink2(vec2(1.0, 1.0)),
+                                CornerRadius { nw: 12, ne: 0, sw: 12, se: 0 },
+                                lerp_color(BG_CARD, BG_HOVER, h1l * 0.72),
+                            );
+                            hp.line_segment(
+                                [pos2(r1_l.left() + 14.0, r1_l.bottom() - 2.0), pos2(r1_l.right() - 10.0, r1_l.bottom() - 2.0)],
+                                Stroke::new(1.6_f32, Color32::from_white_alpha(((if rob3d_live { 215.0 } else { 175.0 }) * h1l).round() as u8)),
+                            );
+                        }
+                        if h1r > 0.01 {
+                            hp.rect_filled(
+                                r1_r.shrink2(vec2(0.0, 1.0)),
+                                CornerRadius::ZERO,
+                                lerp_color(BG_CARD, BG_HOVER, h1r * 0.72),
+                            );
+                            hp.line_segment(
+                                [pos2(r1_r.left() + 10.0, r1_r.bottom() - 2.0), pos2(r1_r.right() - 10.0, r1_r.bottom() - 2.0)],
+                                Stroke::new(1.6_f32, Color32::from_white_alpha((185.0 * h1r).round() as u8)),
+                            );
+                        }
+                        if h2 > 0.01 {
+                            hp.rect_filled(
+                                r2.shrink2(vec2(0.0, 1.0)),
+                                CornerRadius::ZERO,
+                                lerp_color(BG_CARD, BG_HOVER, h2 * 0.72),
+                            );
+                            hp.line_segment(
+                                [pos2(r2.left() + 14.0, r2.bottom() - 2.0), pos2(r2.right() - 14.0, r2.bottom() - 2.0)],
+                                Stroke::new(1.6_f32, Color32::from_white_alpha((175.0 * h2).round() as u8)),
+                            );
+                        }
+                        if phov > 0.01 {
+                            hp.rect_filled(
+                                Rect::from_min_max(pos2(r3.left() + 1.0, r3.top() + 1.0), pos2(r3.right() - 1.0, cy - 1.0)),
+                                CornerRadius { nw: 0, ne: 12, sw: 0, se: 0 },
+                                lerp_color(BG_CARD, BG_HOVER, phov * 0.62),
+                            );
+                        }
+                        hp.line_segment([pos2(r1_split_x, hud_rect.top() + 13.0), pos2(r1_split_x, hud_rect.bottom() - 13.0)], Stroke::new(1.0_f32, BORDER_HAIR));
+                        hp.line_segment([pos2(r2.left(), hud_rect.top() + 10.0), pos2(r2.left(), hud_rect.bottom() - 10.0)], Stroke::new(1.0_f32, BORDER_HAIR));
+                        hp.line_segment([pos2(r3.left(), hud_rect.top() + 10.0), pos2(r3.left(), hud_rect.bottom() - 10.0)], Stroke::new(1.0_f32, BORDER_HAIR));
+                        hp.rect_stroke(hud_rect, CornerRadius::same(13), Stroke::new(1.0_f32, hud_border), StrokeKind::Inside);
+                        hp.line_segment([pos2(hud_rect.left() + 12.0, hud_rect.top() + 1.0), pos2(hud_rect.right() - 12.0, hud_rect.top() + 1.0)], Stroke::new(1.0_f32, Color32::from_white_alpha(18)));
+
+                        // Segment 1 (Option B1 Twin Vector Split): [Pack A Animated Mode Icon + Mode] | [10-Band EQ Curve + Preset]
+                        let engine_on = apo_ready && self.hs_draft.master_enabled;
+                        let orb_c = pos2(r1_l.left() + 21.0, cy);
+                        draw_hud_rob3d_icon(hp, orb_c, self.hs_draft.surround_mode, engine_on, t_anim);
+                        let t1_x = r1_l.left() + 38.0;
+                        hp.text(pos2(t1_x, cy - 10.5), egui::Align2::LEFT_CENTER, "ROB3D", font_med(8.8), lerp_color(INK_DIM, INK_HIGH, h1l * 0.75));
+                        let fx_n = self.hs_draft.active_fx_count();
+                        let (rob3d_tag, rob3d_tag_col) = if !apo_ready {
+                            ("OFF".to_string(), INK_DIM)
+                        } else if !self.hs_draft.master_enabled {
+                            ("BYPASS".to_string(), INK_DIM)
+                        } else if fx_n > 0 {
+                            (format!("{fx_n} FX"), INK_PURE)
+                        } else if self.hs_draft.surround_mode == crate::audio_dsp::SurroundMode::Off {
+                            ("2.0".to_string(), INK_DIM)
+                        } else {
+                            ("7.1".to_string(), INK_PURE)
+                        };
+                        hp.text(pos2(r1_l.right() - 10.0, cy - 10.5), egui::Align2::RIGHT_CENTER, rob3d_tag, font_med(8.8), rob3d_tag_col);
+                        let surr_val = if !apo_ready {
+                            "Locked"
+                        } else if !self.hs_draft.master_enabled {
+                            "Bypass"
+                        } else if wide_hud {
+                            self.hs_draft.surround_mode.short_label()
+                        } else {
+                            match self.hs_draft.surround_mode {
+                                crate::audio_dsp::SurroundMode::Off => "Studio 2.0",
+                                crate::audio_dsp::SurroundMode::Tactical71 => "Tactical",
+                                crate::audio_dsp::SurroundMode::StudioNearfield => "Nearfield",
+                                crate::audio_dsp::SurroundMode::Cinema71 => "Cinema",
+                            }
+                        };
+                        let m_font = font_semi(if wide_hud { 14.5 } else { 13.0 });
+                        let m_fit = fit_text_to_width(hp, surr_val, m_font.clone(), (r1_l.right() - t1_x - 8.0).max(40.0));
+                        hp.text(pos2(t1_x, cy + 5.8), egui::Align2::LEFT_CENTER, m_fit, m_font, if engine_on { INK_PURE } else { INK_DIM });
+
+                        // Right half: Live 10-band EQ curve + active preset name + top-right state tag
+                        let eq_on = engine_on && self.hs_draft.eq_enabled;
+                        let eq_flat = self.hs_draft.eq_gains_db.iter().all(|g| g.abs() < 0.05);
+                        let curve_w = if narrow_hud { 32.0 } else { 30.0 };
+                        let curve_r = Rect::from_min_size(
+                            pos2(r1_r.left() + 11.0, cy - 9.0),
+                            vec2(curve_w, 18.0),
+                        );
+                        draw_hud_eq_sparkline(hp, curve_r, &self.hs_draft.eq_gains_db, eq_on);
+                        if !narrow_hud {
+                            let eq_x = curve_r.right() + 8.0;
+                            hp.text(pos2(eq_x, cy - 10.5), egui::Align2::LEFT_CENTER, "EQ", font_med(8.8), lerp_color(INK_DIM, INK_HIGH, h1r * 0.75));
+                            let (eq_tag, eq_tag_col) = if !apo_ready {
+                                ("LOCK".to_string(), INK_DIM)
+                            } else if !self.hs_draft.master_enabled {
+                                ("BYPASS".to_string(), INK_DIM)
+                            } else if !self.hs_draft.eq_enabled {
+                                ("OFF".to_string(), INK_DIM)
+                            } else if self.hs_draft.manual_preamp_db.abs() >= 0.05 {
+                                let db = self.hs_draft.manual_preamp_db;
+                                (
+                                    if db > 0.0 { format!("+{db:.1} dB") } else { format!("{db:.1} dB") },
+                                    INK_PURE,
+                                )
+                            } else if eq_flat {
+                                ("FLAT".to_string(), INK_DIM)
+                            } else if self.hs_draft.auto_preamp {
+                                ("AUTO".to_string(), INK_PURE)
+                            } else {
+                                ("ON".to_string(), INK_PURE)
+                            };
+                            hp.text(pos2(r1_r.right() - 10.0, cy - 10.5), egui::Align2::RIGHT_CENTER, eq_tag, font_med(8.8), eq_tag_col);
+                            let raw_eq_name = if !apo_ready {
+                                "Locked"
+                            } else if !self.hs_draft.master_enabled {
+                                "Bypass"
+                            } else if !self.hs_draft.eq_enabled {
+                                "Off"
+                            } else if self.hs_draft.eq_preset == crate::audio_dsp::EqPreset::Custom {
+                                self.hs_draft.active_profile_name.as_deref().unwrap_or("Custom")
+                            } else if !wide_hud {
+                                match self.hs_draft.eq_preset {
+                                    crate::audio_dsp::EqPreset::StudioFlat => "Flat",
+                                    crate::audio_dsp::EqPreset::FpsFootsteps => "FPS",
+                                    crate::audio_dsp::EqPreset::WarmMusic => "Music",
+                                    _ => self.hs_draft.eq_preset.label(),
+                                }
+                            } else {
+                                self.hs_draft.eq_preset.label()
+                            };
+                            let eq_font = font_semi(if wide_hud { 14.5 } else { 13.0 });
+                            let eq_fit = fit_text_to_width(hp, raw_eq_name, eq_font.clone(), (r1_r.right() - eq_x - 8.0).max(36.0));
+                            hp.text(pos2(eq_x, cy + 5.8), egui::Align2::LEFT_CENTER, eq_fit, eq_font, if eq_on { INK_PURE } else { INK_DIM });
+                        }
+
+                        // Segment 2: MIC (Reactive Capsule Mic Icon; circle halo strictly when Sidetone is live)
+                        draw_hud_mic_icon(
+                            hp,
+                            pos2(r2.left() + 20.0, cy),
+                            self.display_mic_peak,
+                            self.hs_snap.capture_muted,
+                            apo_ready && self.hs_draft.mic_enc_enabled,
+                            self.hs_snap.sidetone_active,
+                        );
+                        let t2_x = r2.left() + 36.0;
+                        hp.text(pos2(t2_x, cy - 10.5), egui::Align2::LEFT_CENTER, "MIC", font_med(8.8), lerp_color(INK_DIM, INK_HIGH, h2 * 0.75));
+                        let (mic_tag, mic_tag_col) = if self.hs_snap.capture_muted {
+                            ("MUTE", ALERT_RED)
+                        } else if apo_ready && self.hs_draft.mic_enc_enabled {
+                            ("ENC", INK_PURE)
+                        } else if self.hs_snap.sidetone_active {
+                            ("LIVE", INK_PURE)
+                        } else if apo_ready && self.hs_draft.mic_effect != MicEffect::Normal {
+                            ("FX", INK_PURE)
+                        } else {
+                            ("OPEN", INK_DIM)
+                        };
+                        hp.text(pos2(r2.right() - 10.0, cy - 10.5), egui::Align2::RIGHT_CENTER, mic_tag, font_med(8.8), mic_tag_col);
+                        let mic_val = if self.hs_snap.capture_muted {
+                            "Muted".to_string()
+                        } else if apo_ready && self.hs_draft.mic_effect != MicEffect::Normal {
+                            self.hs_draft.mic_effect.label().to_string()
+                        } else {
+                            format!("{}%", self.hs_snap.capture_vol_pct)
+                        };
+                        hp.text(pos2(t2_x, cy + 5.8), egui::Align2::LEFT_CENTER, mic_val, font_semi(if wide_hud { 14.5 } else { 13.0 }), if self.hs_snap.capture_muted { ALERT_RED } else { INK_PURE });
+
+                        // Segment 3: Integrated Output Selector (top) + Mute & Master Volume Slider (bottom)
+                        let top_cy = cy - 10.5;
+                        let bot_cy = cy + 9.0;
+                        let out_lbl = "OUTPUT";
+                        let out_lbl_col = lerp_color(INK_DIM, INK_HIGH, phov * 0.8);
+                        let olg = hp.layout_no_wrap(out_lbl.to_string(), font_med(8.8), out_lbl_col);
+                        let ol_w = olg.size().x;
+                        hp.galley(pos2(r3.left() + 12.0, top_cy - olg.size().y * 0.5), olg, out_lbl_col);
+
+                        let ch_c = pos2(r3.right() - 14.0, top_cy);
+                        let ch_dy = if self.robx_output_menu_open { -1.8_f32 } else { 1.8_f32 };
+                        let ch_col = lerp_color(INK_DIM, INK_PURE, phov);
+                        hp.line_segment([pos2(ch_c.x - 3.0, ch_c.y - ch_dy * 0.55), pos2(ch_c.x, ch_c.y + ch_dy)], Stroke::new(1.25_f32, ch_col));
+                        hp.line_segment([pos2(ch_c.x, ch_c.y + ch_dy), pos2(ch_c.x + 3.0, ch_c.y - ch_dy * 0.55)], Stroke::new(1.25_f32, ch_col));
+
+                        let dev_max_w = (ch_c.x - 9.0 - (r3.left() + 12.0 + ol_w + 8.0)).max(56.0);
+                        let dev_font = font_med(9.3);
+                        let disp_dev = fit_text_to_width(hp, &friendly_dev, dev_font.clone(), dev_max_w);
+                        let dev_col = if !has_out {
+                            INK_DIM
+                        } else if phov > 0.05 {
+                            INK_PURE
+                        } else {
+                            INK_HIGH
+                        };
+                        let dg = hp.layout_no_wrap(disp_dev, dev_font, dev_col);
+                        hp.galley(pos2(ch_c.x - 7.0 - dg.size().x, top_cy - dg.size().y * 0.5), dg, dev_col);
+
+                        // Music-reactive speaker vector icon (bass cone + bass/mid/treble arcs scaled by volume)
+                        let spk_c = pos2(spk_btn_r.center().x + 2.0, bot_cy);
+                        draw_hud_output_icon(
+                            hp,
+                            spk_c,
+                            self.display_out_peak,
+                            &self.display_spectrum,
+                            self.hs_snap.render_vol_pct,
+                            !has_out,
+                            out_muted,
+                        );
+
+                        // Sleek machined slider track + active fill + responsive thumb
+                        let frac = if has_out { self.hs_snap.render_vol_pct as f32 / 100.0 } else { 0.0 };
+                        let thumb_x = track_l + (track_r - track_l) * frac;
+                        let track_rect = Rect::from_min_max(pos2(track_l, bot_cy - 1.7), pos2(track_r, bot_cy + 1.7));
+                        hp.rect_filled(track_rect, CornerRadius::same(2), BG_TRACK);
+                        if thumb_x > track_l + 0.5 {
+                            let fill_rect = Rect::from_min_max(pos2(track_l, bot_cy - 1.7), pos2(thumb_x, bot_cy + 1.7));
+                            hp.rect_filled(
+                                fill_rect,
+                                CornerRadius::same(2),
+                                if out_muted { ALERT_RED.gamma_multiply(0.55) } else { INK_PURE },
+                            );
+                        }
+                        let tr = 4.0 + fhov * 1.1;
+                        if fhov > 0.05 && has_out {
+                            hp.circle_filled(
+                                pos2(thumb_x, bot_cy),
+                                tr + 3.0,
+                                (if out_muted { ALERT_RED } else { INK_PURE }).gamma_multiply(0.16 * fhov),
+                            );
+                        }
+                        hp.circle_filled(
+                            pos2(thumb_x, bot_cy),
+                            tr,
+                            if !has_out {
+                                INK_DIM
+                            } else if out_muted {
+                                ALERT_RED
+                            } else {
+                                INK_PURE
+                            },
+                        );
+
+                        // Click-to-type bare tabular volume number on bottom right (no % sign!)
+                        let num_r = Rect::from_min_max(
+                            pos2(r3.right() - 36.0, bot_cy - 9.0),
+                            pos2(r3.right() - 8.0, bot_cy + 9.0),
+                        );
+                        if !self.robx_vol_editing {
+                            let num_txt = if !has_out {
+                                "--".to_string()
+                            } else {
+                                format!("{}", self.hs_snap.render_vol_pct)
+                            };
+                            let num_font = font_semi(10.8);
+                            let num_col = if !has_out {
+                                INK_DIM
+                            } else if out_muted {
+                                ALERT_RED
+                            } else {
+                                INK_PURE
+                            };
+                            let ng = hp.layout_no_wrap(num_txt, num_font.clone(), num_col);
+                            let off_y = optical_text_offset_y(hp, &num_font);
+                            hp.galley(
+                                pos2(r3.right() - 12.0 - ng.size().x, bot_cy - off_y),
+                                ng,
+                                num_col,
+                            );
+                        }
+                        if has_out && !self.robx_vol_editing {
+                            let n_resp = ui
+                                .interact(num_r, ui.id().with("robx_top_vol_num"), Sense::click())
+                                .on_hover_text("Click to type exact volume (0-100)");
+                            if n_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::Text);
+                                ui.painter().rect_stroke(
+                                    num_r.shrink(0.5),
+                                    CornerRadius::same(4),
+                                    Stroke::new(0.8_f32, BORDER_STRONG),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            if n_resp.clicked() {
+                                self.robx_vol_editing = true;
+                                self.robx_vol_edit_text = format!("{}", self.hs_snap.render_vol_pct);
+                                self.robx_vol_edit_just_opened = true;
+                            }
+                        }
+                    }
+
+                    if self.robx_vol_editing && has_out {
+                        let edit_r = Rect::from_min_max(
+                            pos2(r3.right() - 40.0, (cy + 9.0) - 9.5),
+                            pos2(r3.right() - 7.0, (cy + 9.0) + 9.5),
+                        );
+                        let mut commit_v = false;
+                        let mut cancel_v = false;
+                        let area_v = egui::Area::new(egui::Id::new("robx_vol_inline_edit"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(edit_r.min)
+                            .show(ctx, |ui| {
+                                Frame::NONE
+                                    .fill(Color32::from_rgb(18, 19, 25))
+                                    .stroke(Stroke::new(1.2_f32, INK_PURE))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(3, 1))
+                                    .show(ui, |ui| {
+                                        let te = ui.add_sized(
+                                            vec2(27.0, 17.0),
+                                            egui::TextEdit::singleline(&mut self.robx_vol_edit_text)
+                                                .horizontal_align(Align::Center)
+                                                .frame(false)
+                                                .text_color(INK_PURE)
+                                                .char_limit(3),
+                                        );
+                                        if self.robx_vol_edit_just_opened {
+                                            te.request_focus();
+                                            self.robx_vol_edit_just_opened = false;
+                                        }
+                                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                            cancel_v = true;
+                                        } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                            commit_v = true;
+                                        } else if te.lost_focus() {
+                                            commit_v = true;
+                                        }
+                                    });
+                            });
+                        if !cancel_v && !commit_v && ctx.input(|i| i.pointer.any_pressed()) {
+                            if let Some(ppos) = ctx.input(|i| i.pointer.interact_pos()) {
+                                if !area_v.response.rect.contains(ppos) {
+                                    commit_v = true;
+                                }
+                            }
+                        }
+                        if commit_v {
+                            if let Ok(parsed) = self.robx_vol_edit_text.trim().parse::<i32>() {
+                                let next_v = parsed.clamp(0, 100) as u8;
+                                let prev_v = self.hs_snap.render_vol_pct;
+                                if next_v != prev_v {
+                                    self.emit_volume_sfx(prev_v, next_v);
+                                    self.hs_snap.render_vol_pct = next_v;
+                                    self.send_hs(HeadsetCommand::SetRenderVolume(next_v as f32 / 100.0));
+                                }
+                                if out_muted && next_v > 0 {
+                                    self.hs_snap.render_muted = false;
+                                    self.send_hs(HeadsetCommand::SetRenderMute(false));
+                                }
+                            }
+                            self.robx_vol_editing = false;
+                        } else if cancel_v {
+                            self.robx_vol_editing = false;
+                        }
+                    }
+
+                    let rob3d_tip = if !apo_ready {
+                        "RobX Audio Engine unavailable\nRight-click: Open Rob3D".to_string()
+                    } else {
+                        format!(
+                            "Rob3D: {}\nLeft-click: Cycle 2.0 / 7.1 mode · Scroll: Prev/Next · Right-click: Open Rob3D",
+                            self.hs_draft.surround_mode.short_label()
+                        )
+                    };
+                    let eq_name_lbl = if self.hs_draft.eq_preset == crate::audio_dsp::EqPreset::Custom {
+                        self.hs_draft.active_profile_name.as_deref().unwrap_or("Custom")
+                    } else {
+                        self.hs_draft.eq_preset.label()
+                    };
+                    let eq_tip = if !apo_ready {
+                        "Equalizer unavailable until RobX Audio Engine is ready\nRight-click: Open Equalizer".to_string()
+                    } else {
+                        format!(
+                            "Equalizer: {} ({})\nLeft-click: Toggle On/Off · Scroll: Cycle presets · Right-click: Open Equalizer",
+                            eq_name_lbl,
+                            if self.hs_draft.eq_enabled { "On" } else { "Off" }
+                        )
+                    };
+                    let mic_tip = format!(
+                        "Mic: {}\nLeft-click: Mute / Unmute · Scroll: Volume · Right-click: Open Mic Studio",
+                        if self.hs_snap.capture_muted {
+                            "Muted".to_string()
+                        } else {
+                            format!("{}%", self.hs_snap.capture_vol_pct)
+                        }
+                    );
+
+                    let c1_l = c1_l_resp.on_hover_text(rob3d_tip);
+                    let c1_r = c1_r_resp.on_hover_text(eq_tip);
+                    let c2 = c2_resp.on_hover_text(mic_tip);
+                    let top_scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+
+                    // ROB3D: Left-click / Scroll cycles modes without committing unsaved EQ edits (Bug #1 & #2 fix)
+                    if c1_l.secondary_clicked() {
+                        self.switch_robx_tab(RobXTab::Rob3D);
+                    } else if apo_ready && (c1_l.clicked() || (c1_l.hovered() && top_scroll_y.abs() > 0.1)) {
+                        let modes = crate::audio_dsp::SurroundMode::ALL;
+                        let cur_idx = modes.iter().position(|m| *m == self.hs_draft.surround_mode).unwrap_or(0);
+                        let next_idx = if c1_l.clicked() || top_scroll_y < 0.0 {
+                            (cur_idx + 1) % modes.len()
+                        } else {
+                            (cur_idx + modes.len() - 1) % modes.len()
+                        };
+                        let next_mode = modes[next_idx];
+                        self.hs_draft.surround_mode = next_mode;
+                        self.rob3d_sweep_start = None;
+                        self.rob3d_lr_sweep_start = None;
+                        self.rob3d_ping_spk = None;
+                        self.robx_toggle_grace_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(450));
+                        self.send_hs(HeadsetCommand::SetSurroundMode(next_mode));
+                    }
+
+                    // EQ: Left-click toggles On/Off without committing unsaved EQ edits (Bug #1 & #2 fix)
+                    if c1_r.secondary_clicked() {
+                        self.switch_robx_tab(RobXTab::Equalizer);
+                    } else if apo_ready && c1_r.clicked() {
+                        self.hs_draft.eq_enabled = !self.hs_draft.eq_enabled;
+                        self.robx_toggle_grace_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(450));
+                        self.send_hs(HeadsetCommand::ToggleEqEnabled);
+                    } else if apo_ready && c1_r.hovered() && top_scroll_y.abs() > 0.1 {
+                        let eq_clean = self.robx_eq_edit_band.is_none()
+                            && !self.robx_eq_drag_moved
+                            && (0..10).all(|i| {
+                                (self.hs_draft.eq_gains_db[i] - self.robx_eq_committed_gains[i]).abs() < 0.01
+                            });
+                        if eq_clean {
+                            let mut choices: Vec<(bool, String)> = crate::audio_dsp::EqPreset::BUILTINS
+                                .iter()
+                                .map(|p| (false, p.label().to_string()))
+                                .collect();
+                            for cp in &self.hs_draft.custom_profiles {
+                                choices.push((true, cp.name.clone()));
+                            }
+                            if !choices.is_empty() {
+                                let cur_idx = choices
+                                    .iter()
+                                    .position(|(is_c, nm)| {
+                                        if *is_c {
+                                            self.hs_draft.eq_preset == crate::audio_dsp::EqPreset::Custom
+                                                && self.hs_draft.active_profile_name.as_deref() == Some(nm.as_str())
+                                        } else {
+                                            self.hs_draft.eq_preset.label() == nm.as_str()
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                let step = if top_scroll_y < 0.0 { 1 } else { choices.len() - 1 };
+                                let (next_c, next_nm) = &choices[(cur_idx + step) % choices.len()];
+                                if *next_c {
+                                    self.hs_draft.select_custom_profile(next_nm);
+                                } else if let Some(&p) = crate::audio_dsp::EqPreset::BUILTINS
+                                    .iter()
+                                    .find(|p| p.label() == next_nm.as_str())
+                                {
+                                    self.hs_draft.apply_preset(p);
+                                }
+                                self.robx_eq_committed_gains = self.hs_draft.eq_gains_db;
+                                self.robx_eq_committed_preset = self.hs_draft.eq_preset;
+                                self.robx_eq_committed_profile = self.hs_draft.active_profile_name.clone();
+                                self.push_hs_live();
+                                self.push_hs_dsp(true);
+                            }
+                        }
+                    }
+
+                    // MIC: Left-click toggles Mute/Unmute; Scroll adjusts volume %; Right-click opens Mic Studio tab
+                    if c2.secondary_clicked() {
+                        self.switch_robx_tab(RobXTab::MicStudio);
+                    } else if c2.clicked() {
+                        let next_m = !self.hs_snap.capture_muted;
+                        self.hs_snap.capture_muted = next_m;
+                        self.send_hs(HeadsetCommand::SetCaptureMute(next_m));
+                    } else if c2.hovered() && top_scroll_y.abs() > 0.1 {
+                        let step: i16 = if top_scroll_y > 0.0 { 2 } else { -2 };
+                        let next_v = (self.hs_snap.capture_vol_pct as i16 + step).clamp(0, 100) as u8;
+                        if next_v != self.hs_snap.capture_vol_pct {
+                            self.hs_snap.capture_vol_pct = next_v;
+                            self.send_hs(HeadsetCommand::SetCaptureVolume(next_v as f32 / 100.0));
+                        }
+                    }
+
+                    let mid_y = tier1_full.bottom();
+                    ui.painter().line_segment([pos2(panel_left, mid_y), pos2(panel_right, mid_y)], Stroke::new(1.0_f32, Color32::from_rgb(24, 24, 30)));
+
+                    // Tier 2 (42 px): Crisp Centered 5-Tab Bar (matches AJ139 Pro & WHG03P rhythm 1:1!)
+                    let tier2_h = 42.0_f32;
+                    let tier2_full = ui.allocate_exact_size(vec2(outer_w, tier2_h), Sense::hover()).0;
+                    let compact_nav = tier1_rect.width() < 740.0;
+                    let robx_nav: [(RobXTab, &str, f32); 5] = if compact_nav {
+                        [
+                            (RobXTab::Rob3D, "Rob3D", 74.0),
+                            (RobXTab::Equalizer, "Equalizer", 86.0),
+                            (RobXTab::MicStudio, "Mic Studio", 92.0),
+                            (RobXTab::AppMixer, "App Mixer", 88.0),
+                            (RobXTab::Engine, "Engine", 74.0),
+                        ]
+                    } else {
+                        [
+                            (RobXTab::Rob3D, "Rob3D", 92.0),
+                            (RobXTab::Equalizer, "Equalizer", 108.0),
+                            (RobXTab::MicStudio, "Mic Studio", 114.0),
+                            (RobXTab::AppMixer, "App Mixer", 110.0),
+                            (RobXTab::Engine, "Engine", 92.0),
+                        ]
+                    };
+                    let nav_gap = if compact_nav { 4.0_f32 } else { 8.0_f32 };
+                    let total_nav_w: f32 = robx_nav.iter().map(|(_, _, w)| *w).sum::<f32>() + nav_gap * 4.0;
+                    let mut cx = tier2_full.center().x - total_nav_w * 0.5;
+                    for (rt, label, w) in robx_nav {
+                        let tab_rect = Rect::from_min_size(pos2(cx, tier2_full.top()), vec2(w, tier2_h));
+                        let resp = ui.interact(tab_rect, ui.id().with(("robx_tier2_tab", label)), Sense::click());
+                        let selected = self.robx_tab == rt;
+                        let tp = ui.painter();
+                        if resp.hovered() && !selected {
+                            tp.rect_filled(tab_rect.shrink2(vec2(2.0, 5.0)), CornerRadius::same(8), Color32::from_rgb(20, 20, 25));
+                        }
+                        let fg = if selected { INK_PURE } else if resp.hovered() { INK_HIGH } else { Color32::from_rgb(146, 146, 159) };
+                        let nav_fs = if compact_nav { 11.8 } else { 12.6 };
+                        let lg = tp.layout_no_wrap(label.into(), if selected { font_semi(nav_fs) } else { font_med(nav_fs) }, fg);
+                        let cw = 14.0 + 6.0 + lg.size().x;
+                        let sx = tab_rect.center().x - cw * 0.5;
+                        let ic = pos2(sx + 7.0, tab_rect.center().y);
+                        match rt {
+                            RobXTab::Rob3D => draw_icon_surround(tp, ic, fg),
+                            RobXTab::Equalizer => draw_icon_eq(tp, ic, fg),
+                            RobXTab::MicStudio => draw_icon_mic(tp, ic, fg),
+                            RobXTab::AppMixer => draw_icon_mixer(tp, ic, fg),
+                            RobXTab::Engine => draw_icon_engine(tp, ic, fg),
+                        }
+                        tp.galley(pos2(sx + 20.0, tab_rect.center().y - lg.size().y * 0.5), lg, fg);
+                        if rt == RobXTab::Engine && !apo_ready {
+                            tp.circle_filled(pos2(tab_rect.right() - 8.0, tab_rect.top() + 11.0), 2.4, Color32::from_rgb(252, 211, 77));
+                        }
+                        if selected {
+                            let bar = Rect::from_min_max(pos2(tab_rect.left() + 10.0, tab_rect.bottom() - 2.5), pos2(tab_rect.right() - 10.0, tab_rect.bottom()));
+                            tp.rect_filled(bar, CornerRadius::same(2), INK_PURE);
+                        }
+                        if resp.clicked() && self.robx_tab != rt {
+                            self.switch_robx_tab(rt);
+                        }
+                        cx += w + nav_gap;
+                    }
+
+                    // Custom obsidian floating dropdown menu for Output selection (anchored under r3!)
+                    if self.robx_output_menu_open {
+                        let menu_w = r3.width().max(332.0);
+                        let menu_pos = pos2(r3.right() - menu_w, r3.bottom() + 6.0);
+                        let mut close_menu = false;
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close_menu = true;
+                        }
+                        let area_resp = egui::Area::new(egui::Id::new("robx_out_menu_popup"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(menu_pos)
+                            .show(ctx, |ui| {
+                                Frame::NONE
+                                    .fill(Color32::from_rgb(13, 13, 16))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                                    .corner_radius(CornerRadius::same(11))
+                                    .inner_margin(Margin::symmetric(8, 8))
+                                    .shadow(egui::Shadow {
+                                        offset: [0, 8],
+                                        blur: 22,
+                                        spread: 0,
+                                        color: Color32::from_black_alpha(150),
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_width(menu_w - 16.0);
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        ui.label(txt_med("PLAYBACK OUTPUT DEVICE", 9.0, INK_DIM));
+                                        ui.add_space(2.0);
+
+                                        let mut chosen_out = self.hs_draft.target_render_id.clone();
+                                        let mut clicked_existing_non_default = false;
+                                        if render_devices.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.label(txt_reg("No playback devices detected.", 10.6, INK_DIM));
+                                        }
+                                        for d in &render_devices {
+                                            let sel = chosen_out
+                                                .as_deref()
+                                                .map_or(d.is_default, |tid| tid == d.id.as_str());
+                                            let label = friendly_output_device_name(&d.name, Some(d.mode));
+                                            if draw_output_device_row(
+                                                ui,
+                                                &label,
+                                                Some(&d.name),
+                                                sel,
+                                                d.is_default,
+                                            ) {
+                                                // Selecting an output immediately sets it as Windows default and keeps the menu open
+                                                if sel && !d.is_default {
+                                                    clicked_existing_non_default = true;
+                                                }
+                                                chosen_out = Some(d.id.clone());
+                                            }
+                                        }
+                                        if chosen_out != self.hs_draft.target_render_id {
+                                            self.hs_draft.target_render_id = chosen_out;
+                                            self.push_hs_dsp(false);
+                                        } else if clicked_existing_non_default {
+                                            self.send_hs(HeadsetCommand::SetDefaultRender);
+                                        }
+
+                                        let (sep_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::hover());
+                                        ui.painter().line_segment(
+                                            [pos2(sep_r.left() + 2.0, sep_r.center().y), pos2(sep_r.right() - 2.0, sep_r.center().y)],
+                                            Stroke::new(1.0_f32, BORDER_HAIR),
+                                        );
+                                        let mut auto_new = self.hs_draft.auto_switch_new_output;
+                                        ui.allocate_ui_with_layout(
+                                            vec2(ui.available_width(), 24.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.set_min_height(24.0);
+                                                ui.label(txt_med("Auto-switch new devices", 10.2, INK_HIGH))
+                                                    .on_hover_text("Automatically switch playback to newly plugged-in or turned-on devices");
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if pill_toggle_sm(ui, &mut auto_new).changed() {
+                                                        self.hs_draft.auto_switch_new_output = auto_new;
+                                                        self.send_hs(HeadsetCommand::SetAutoSwitchNewOutput(auto_new));
+                                                    }
+                                                });
+                                            },
+                                        );
+                                    });
+                            });
+                        if !pill_resp.clicked() && ctx.input(|i| i.pointer.any_pressed()) {
+                            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                                if !area_resp.response.rect.contains(pos) && !dev_row_r.contains(pos) {
+                                    close_menu = true;
+                                }
+                            }
+                        }
+                        if close_menu {
+                            self.robx_output_menu_open = false;
+                        }
+                    }
+
+                    let bot_y = tier2_full.bottom();
+                    ui.painter().line_segment([pos2(panel_left, bot_y), pos2(panel_right, bot_y)], Stroke::new(1.0_f32, BORDER_HAIR));
+                    return;
                 }
 
+                if self.active_device == ActiveDevice::Headset {
+                    let p = ui.painter();
+                    let name_g = p.layout_no_wrap(
+                        self.hs_snap.product_name.clone(),
+                        font_semi(15.2),
+                        INK_PURE,
+                    );
+                    p.galley(
+                        pos2(tier1_rect.left(), cy - 8.5 - name_g.size().y * 0.5),
+                        name_g,
+                        INK_PURE,
+                    );
+                    let dot_c = pos2(tier1_rect.left() + 4.0, cy + 10.5);
+                    let sr_khz = self.hs_snap.sample_rate_hz as f32 / 1000.0;
+                    let (st_lbl, st_col) = if !self.hs_snap.connected {
+                        p.circle_filled(dot_c, 3.0, ALERT_RED);
+                        ("Unplugged · RobX still active for other headphones".to_string(), INK_DIM)
+                    } else {
+                        match self.hs_snap.link_mode {
+                            HeadsetLinkMode::WiredUsb => {
+                                let phase = (t_anim * 0.72) % 1.0;
+                                let ring_r = 2.6 + ease_out_cubic(phase) * 4.8;
+                                let ring_a = ((1.0 - phase) * 165.0).round() as u8;
+                                p.circle_stroke(
+                                    dot_c,
+                                    ring_r,
+                                    Stroke::new(
+                                        1.1_f32,
+                                        Color32::from_rgba_unmultiplied(
+                                            EMERALD.r(),
+                                            EMERALD.g(),
+                                            EMERALD.b(),
+                                            ring_a,
+                                        ),
+                                    ),
+                                );
+                                p.circle_filled(dot_c, 2.8, EMERALD);
+                                (format!("Fantech · Wired USB-C · Charging · {sr_khz:.0} kHz"), INK_HIGH)
+                            }
+                            HeadsetLinkMode::Bluetooth => {
+                                let bt_blue = Color32::from_rgb(96, 165, 250);
+                                p.circle_filled(dot_c, 4.4, Color32::from_rgba_unmultiplied(96, 165, 250, 42));
+                                p.circle_filled(dot_c, 2.8, bt_blue);
+                                let lbl = match self.hs_snap.battery_pct {
+                                    Some(bp) => format!("Fantech · Bluetooth · {bp}% Battery"),
+                                    None => format!("Fantech · Bluetooth · {sr_khz:.0} kHz"),
+                                };
+                                (lbl, INK_HIGH)
+                            }
+                            HeadsetLinkMode::Wireless24G => {
+                                p.circle_filled(dot_c, 2.8, EMERALD);
+                                (format!("Fantech · 2.4GHz Wireless · {sr_khz:.0} kHz"), INK_MID)
+                            }
+                            HeadsetLinkMode::Disconnected => {
+                                p.circle_filled(dot_c, 3.0, ALERT_RED);
+                                ("Unplugged".to_string(), INK_DIM)
+                            }
+                        }
+                    };
+                    let sg = p.layout_no_wrap(st_lbl, font_reg(11.2), st_col);
+                    p.galley(pos2(tier1_rect.left() + 14.0, cy + 10.5 - sg.size().y * 0.5), sg, st_col);
+
+                    // Right: Machined Unified Obsidian HUD Strip (Link · Output · Microphone)
+                    let card_h = 50.0_f32;
+                    let w1 = 158.0_f32;
+                    let w2 = 156.0_f32;
+                    let w3 = 156.0_f32;
+                    let card_top = cy - card_h * 0.5;
+                    let r3 = Rect::from_min_size(pos2(tier1_rect.right() - w3, card_top), vec2(w3, card_h));
+                    let r2 = Rect::from_min_size(pos2(r3.left() - w2, card_top), vec2(w2, card_h));
+                    let r1 = Rect::from_min_size(pos2(r2.left() - w1, card_top), vec2(w1, card_h));
+                    let hud_rect = Rect::from_min_max(r1.min, r3.max);
+                    telemetry_rects = [r1, r2, r3];
+
+                    let c1_resp = ui.interact(r1, ui.id().with("hs_hud_link"), Sense::click());
+                    let c2_resp = ui.interact(r2, ui.id().with("hs_hud_out"), Sense::click());
+                    let c3_resp = ui.interact(r3, ui.id().with("hs_hud_mic"), Sense::click());
+                    let h1 = ctx.animate_bool_responsive(ui.id().with("hs_h1"), c1_resp.hovered());
+                    let h2 = ctx.animate_bool_responsive(ui.id().with("hs_h2"), c2_resp.hovered());
+                    let h3 = ctx.animate_bool_responsive(ui.id().with("hs_h3"), c3_resp.hovered());
+                    if c1_resp.hovered() || c2_resp.hovered() || c3_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+
+                    let bt_blue = Color32::from_rgb(96, 165, 250);
+                    let hud_border = match self.hs_snap.link_mode {
+                        HeadsetLinkMode::WiredUsb => Color32::from_rgba_unmultiplied(EMERALD.r(), EMERALD.g(), EMERALD.b(), 88),
+                        HeadsetLinkMode::Bluetooth => Color32::from_rgba_unmultiplied(96, 165, 250, 92),
+                        _ => BORDER_SUB,
+                    };
+
+                    {
+                        let hp = ui.painter();
+                        hp.rect_filled(hud_rect.translate(vec2(0.0, 2.0)), CornerRadius::same(13), Color32::from_black_alpha(52));
+                        hp.rect_filled(hud_rect, CornerRadius::same(13), BG_CARD);
+                        if h1 > 0.01 {
+                            hp.rect_filled(
+                                r1.shrink(1.0),
+                                CornerRadius { nw: 12, ne: 0, sw: 12, se: 0 },
+                                lerp_color(BG_CARD, BG_HOVER, h1 * 0.72),
+                            );
+                            let acc = if self.hs_snap.link_mode == HeadsetLinkMode::Bluetooth { bt_blue } else { INK_PURE };
+                            hp.line_segment(
+                                [pos2(r1.left() + 18.0, r1.bottom() - 2.0), pos2(r1.right() - 16.0, r1.bottom() - 2.0)],
+                                Stroke::new(1.6_f32, acc.gamma_multiply(0.8 * h1)),
+                            );
+                        }
+                        if h2 > 0.01 {
+                            hp.rect_filled(
+                                r2.shrink2(vec2(0.0, 1.0)),
+                                CornerRadius::ZERO,
+                                lerp_color(BG_CARD, BG_HOVER, h2 * 0.72),
+                            );
+                            hp.line_segment(
+                                [pos2(r2.left() + 16.0, r2.bottom() - 2.0), pos2(r2.right() - 16.0, r2.bottom() - 2.0)],
+                                Stroke::new(1.6_f32, Color32::from_white_alpha((175.0 * h2).round() as u8)),
+                            );
+                        }
+                        if h3 > 0.01 {
+                            hp.rect_filled(
+                                r3.shrink(1.0),
+                                CornerRadius { nw: 0, ne: 12, sw: 0, se: 12 },
+                                lerp_color(BG_CARD, BG_HOVER, h3 * 0.72),
+                            );
+                            hp.line_segment(
+                                [pos2(r3.left() + 16.0, r3.bottom() - 2.0), pos2(r3.right() - 18.0, r3.bottom() - 2.0)],
+                                Stroke::new(1.6_f32, Color32::from_white_alpha((175.0 * h3).round() as u8)),
+                            );
+                        }
+                        hp.line_segment([pos2(r2.left(), hud_rect.top() + 10.0), pos2(r2.left(), hud_rect.bottom() - 10.0)], Stroke::new(1.0_f32, BORDER_HAIR));
+                        hp.line_segment([pos2(r3.left(), hud_rect.top() + 10.0), pos2(r3.left(), hud_rect.bottom() - 10.0)], Stroke::new(1.0_f32, BORDER_HAIR));
+                        hp.rect_stroke(hud_rect, CornerRadius::same(13), Stroke::new(1.0_f32, hud_border), StrokeKind::Inside);
+                        hp.line_segment([pos2(hud_rect.left() + 12.0, hud_rect.top() + 1.0), pos2(hud_rect.right() - 12.0, hud_rect.top() + 1.0)], Stroke::new(1.0_f32, Color32::from_white_alpha(18)));
+
+                        // Segment 1: LINK (Animated Mode Icon + Live BT Battery Bar)
+                        draw_hud_link_icon(hp, pos2(r1.left() + 21.0, cy), self.hs_snap.link_mode, t_anim);
+                        let t1_x = r1.left() + 39.0;
+                        hp.text(pos2(t1_x, cy - 10.5), egui::Align2::LEFT_CENTER, "LINK", font_med(8.8), lerp_color(INK_DIM, INK_HIGH, h1 * 0.75));
+                        if let Some(bp) = self.hs_snap.battery_pct {
+                            hp.text(pos2(r1.right() - 12.0, cy - 10.5), egui::Align2::RIGHT_CENTER, format!("{bp}%"), font_semi(9.6), bt_blue);
+                            let br = Rect::from_min_max(pos2(t1_x, r1.bottom() - 5.5), pos2(r1.right() - 12.0, r1.bottom() - 2.8));
+                            hp.rect_filled(br, CornerRadius::same(2), BG_TRACK);
+                            let fw = (br.width() * (bp.min(100) as f32 / 100.0)).max(3.0);
+                            hp.rect_filled(Rect::from_min_size(br.min, vec2(fw, br.height())), CornerRadius::same(2), bt_blue);
+                        } else if let Some(fw) = &self.hs_snap.fw_version {
+                            hp.text(pos2(r1.right() - 12.0, cy - 10.5), egui::Align2::RIGHT_CENTER, fw, font_reg(9.0), INK_DIM);
+                        }
+                        let link_val = match self.hs_snap.link_mode {
+                            HeadsetLinkMode::WiredUsb => "USB-C",
+                            HeadsetLinkMode::Wireless24G => "2.4GHz",
+                            HeadsetLinkMode::Bluetooth => "Bluetooth",
+                            HeadsetLinkMode::Disconnected => "Offline",
+                        };
+                        hp.text(pos2(t1_x, cy + 5.5), egui::Align2::LEFT_CENTER, link_val, font_semi(14.5), if self.hs_snap.connected { INK_PURE } else { INK_DIM });
+
+                        // Segment 2: OUTPUT (Music-Reactive Speaker Cone + Bass/Mid/Treble Arcs)
+                        draw_hud_output_icon(
+                            hp,
+                            pos2(r2.left() + 22.0, cy),
+                            self.display_out_peak,
+                            &self.display_spectrum,
+                            self.hs_snap.render_vol_pct,
+                            self.hs_snap.render_muted || !self.hs_snap.connected,
+                            self.hs_snap.render_muted,
+                        );
+                        let t2_x = r2.left() + 42.0;
+                        hp.text(pos2(t2_x, cy - 10.5), egui::Align2::LEFT_CENTER, "OUTPUT", font_med(8.8), lerp_color(INK_DIM, INK_HIGH, h2 * 0.75));
+                        let out_txt = if !self.hs_snap.connected {
+                            "--".to_string()
+                        } else if self.hs_snap.render_muted {
+                            "Muted".to_string()
+                        } else {
+                            format!("{}%", self.hs_snap.render_vol_pct)
+                        };
+                        let og = hp.layout_no_wrap(out_txt, font_semi(15.6), if self.hs_snap.render_muted { ALERT_RED } else { INK_PURE });
+                        let ow = og.size().x;
+                        hp.galley(pos2(t2_x, cy + 6.0 - og.size().y * 0.5), og, if self.hs_snap.render_muted { ALERT_RED } else { INK_PURE });
+                        if self.hs_snap.connected && !self.hs_snap.render_muted {
+                            hp.text(pos2(t2_x + ow + 4.0, cy + 7.2), egui::Align2::LEFT_CENTER, format!("{:+.0} dB", self.hs_snap.render_vol_db), font_reg(9.6), INK_MID);
+                        }
+
+                        // Segment 3: MICROPHONE (Reactive Capsule Mic Icon + Voice Pulse)
+                        let apo_ready = self.hs_snap.eq_apo.ready_for_render();
+                        draw_hud_mic_icon(
+                            hp,
+                            pos2(r3.left() + 21.0, cy),
+                            self.display_mic_peak,
+                            self.hs_snap.capture_muted || !self.hs_snap.connected,
+                            apo_ready && self.hs_draft.mic_enc_enabled,
+                            self.hs_snap.sidetone_active,
+                        );
+                        let t3_x = r3.left() + 38.0;
+                        hp.text(pos2(t3_x, cy - 10.5), egui::Align2::LEFT_CENTER, "MICROPHONE", font_med(8.8), lerp_color(INK_DIM, INK_HIGH, h3 * 0.75));
+                        if apo_ready && self.hs_draft.mic_enc_enabled {
+                            hp.text(pos2(r3.right() - 12.0, cy - 10.5), egui::Align2::RIGHT_CENTER, "ENC", font_med(8.8), INK_PURE);
+                        }
+                        let mic_txt = if !self.hs_snap.connected {
+                            "--".to_string()
+                        } else if self.hs_snap.capture_muted {
+                            "Muted".to_string()
+                        } else {
+                            format!("{}%", self.hs_snap.capture_vol_pct)
+                        };
+                        hp.text(pos2(t3_x, cy + 6.5), egui::Align2::LEFT_CENTER, mic_txt, font_semi(15.6), if self.hs_snap.capture_muted { ALERT_RED } else { INK_PURE });
+                    }
+
+                    if c1_resp.on_hover_text("Click to refresh WHG03P hardware status").clicked() {
+                        self.send_hs(HeadsetCommand::Refresh);
+                    }
+                    if c2_resp.on_hover_text("Click to mute / unmute headphones").clicked() {
+                        self.send_hs(HeadsetCommand::ToggleRenderMute);
+                    }
+                    if c3_resp.on_hover_text("Click to mute / unmute microphone").clicked() {
+                        self.send_hs(HeadsetCommand::SetCaptureMute(!self.hs_snap.capture_muted));
+                    }
+
+                    let mid_y = tier1_full.bottom();
+                    ui.painter().line_segment([pos2(panel_left, mid_y), pos2(panel_right, mid_y)], Stroke::new(1.0_f32, Color32::from_rgb(24, 24, 30)));
+
+                    // Tier 2 (42 px): Headset Overview + quick Open RobX shortcut
+                    let tier2_h = 42.0_f32;
+                    let tier2_full = ui.allocate_exact_size(vec2(outer_w, tier2_h), Sense::hover()).0;
+                    let hw_w = 128.0_f32;
+                    let robx_w = 132.0_f32;
+                    let nav_gap = 8.0_f32;
+                    let start_x = tier2_full.center().x - (hw_w + robx_w + nav_gap) * 0.5;
+                    let hw_rect = Rect::from_min_size(pos2(start_x, tier2_full.top()), vec2(hw_w, tier2_h));
+                    let tp = ui.painter();
+                    let lg = tp.layout_no_wrap("Overview".into(), font_semi(12.8), INK_PURE);
+                    let cw = 14.0 + 7.0 + lg.size().x;
+                    let sx = hw_rect.center().x - cw * 0.5;
+                    draw_icon_headset(tp, pos2(sx + 7.0, hw_rect.center().y), INK_PURE);
+                    tp.galley(pos2(sx + 21.0, hw_rect.center().y - lg.size().y * 0.5), lg, INK_PURE);
+                    tp.rect_filled(
+                        Rect::from_min_max(pos2(hw_rect.left() + 10.0, hw_rect.bottom() - 2.5), pos2(hw_rect.right() - 10.0, hw_rect.bottom())),
+                        CornerRadius::same(2),
+                        INK_PURE,
+                    );
+
+                    let rx_rect = Rect::from_min_size(pos2(hw_rect.right() + nav_gap, tier2_full.top()), vec2(robx_w, tier2_h));
+                    let rx_resp = ui.interact(rx_rect, ui.id().with("hs_jump_robx"), Sense::click());
+                    let tp = ui.painter();
+                    if rx_resp.hovered() {
+                        tp.rect_filled(rx_rect.shrink2(vec2(2.0, 5.0)), CornerRadius::same(8), Color32::from_rgb(20, 20, 25));
+                    }
+                    let rfg = if rx_resp.hovered() { INK_PURE } else { Color32::from_rgb(146, 146, 159) };
+                    let rlg = tp.layout_no_wrap("Open RobX".into(), font_med(12.8), rfg);
+                    let rcw = 14.0 + 7.0 + rlg.size().x;
+                    let rsx = rx_rect.center().x - rcw * 0.5;
+                    draw_icon_robx(tp, pos2(rsx + 7.0, rx_rect.center().y), rfg);
+                    tp.galley(pos2(rsx + 21.0, rx_rect.center().y - rlg.size().y * 0.5), rlg, rfg);
+                    if rx_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.switch_device(ActiveDevice::RobX);
+                    }
+
+                    let bot_y = tier2_full.bottom();
+                    ui.painter().line_segment([pos2(panel_left, bot_y), pos2(panel_right, bot_y)], Stroke::new(1.0_f32, BORDER_HAIR));
+                    return;
+                }
+
+                // Mouse Mode: clean device name + live status left (logo & version live on left rail)
+                let live_led_level = self.mouse_led_live_level(t_anim);
+                let p = ui.painter();
                 let firmx_galley =
-                    p.layout_no_wrap("FirmX".to_string(), font_semi(15.2), INK_PURE);
-                let firmx_w = firmx_galley.size().x;
+                    p.layout_no_wrap("AJ139 Pro 4K".to_string(), font_semi(15.2), INK_PURE);
                 p.galley(
-                    pos2(tier1_rect.left() + 52.0, cy - 8.5 - firmx_galley.size().y * 0.5),
+                    pos2(tier1_rect.left(), cy - 8.5 - firmx_galley.size().y * 0.5),
                     firmx_galley,
                     INK_PURE,
                 );
-                let update_avail = matches!(self.update_state, UpdateState::Available { .. });
-                let ver_galley =
-                    p.layout_no_wrap(APP_VERSION.to_string(), font_med(9.2), INK_MID);
-                let dot_extra = if update_avail { 10.0 } else { 0.0 };
-                let ver_w = (ver_galley.size().x + 12.0 + dot_extra).max(40.0);
-                let ver_rect = Rect::from_min_size(
-                    pos2(tier1_rect.left() + 52.0 + firmx_w + 7.0, cy - 16.0),
-                    vec2(ver_w, 15.0),
-                );
-                let ver_resp =
-                    ui.interact(ver_rect, ui.id().with("fx_ver_about"), Sense::click());
-                let ver_hover = ver_resp.hovered();
-                let vp = ui.painter();
-                vp.rect_filled(
-                    ver_rect,
-                    CornerRadius::same(5),
-                    if ver_hover { BG_HOVER } else { BG_TRACK },
-                );
-                vp.rect_stroke(
-                    ver_rect,
-                    CornerRadius::same(5),
-                    Stroke::new(
-                        1.0_f32,
-                        if ver_hover {
-                            BORDER_STRONG
-                        } else if update_avail {
-                            Color32::from_rgb(134, 96, 40)
-                        } else {
-                            BORDER_SUB
-                        },
-                    ),
-                    StrokeKind::Inside,
-                );
-                let text_x = ver_rect.center().x - (ver_galley.size().x + dot_extra) * 0.5;
-                vp.galley(
-                    pos2(text_x, ver_rect.center().y - ver_galley.size().y * 0.5),
-                    ver_galley,
-                    if ver_hover { INK_PURE } else { INK_MID },
-                );
-                if update_avail {
-                    vp.circle_filled(
-                        pos2(ver_rect.right() - 7.5, ver_rect.center().y),
-                        2.5,
-                        Color32::from_rgb(252, 211, 77),
-                    );
-                }
-                let ver_tip = match &self.update_state {
-                    UpdateState::Available { latest, .. } => {
-                        format!("Update available ({latest}) · Click to view")
-                    }
-                    _ => "About FirmX & check for updates".to_string(),
-                };
-                if ver_resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(ver_tip)
-                    .clicked()
-                {
-                    self.about_open = !self.about_open;
-                    self.about_opened_at = Instant::now();
-                }
 
-                let dot_c = pos2(tier1_rect.left() + 56.0, cy + 10.5);
+                let dot_c = pos2(tier1_rect.left() + 4.0, cy + 10.5);
+                let active_dpi_dot = self
+                    .snap
+                    .config
+                    .as_ref()
+                    .map(|c| c.dpi_stages[c.dpi_active.min(5) as usize].color)
+                    .filter(|c| c[0].max(c[1]).max(c[2]) >= 40)
+                    .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+                    .unwrap_or(INK_PURE);
+                let mouse_full = self.snap.battery_pct == Some(100);
                 let (status_label, status_col) = if !self.snap.receiver_connected {
                     p.circle_filled(dot_c, 3.0, ALERT_RED);
                     ("Unplugged", INK_MID)
-                } else if self.snap.charging {
+                } else if self.snap.charging && !mouse_full {
                     let phase = (t_anim * 0.72) % 1.0;
                     let ring_r = 2.6 + ease_out_cubic(phase) * 4.8;
                     let ring_a = ((1.0 - phase) * 165.0).round() as u8;
@@ -991,14 +2936,18 @@ impl FirmXApp {
                         ring_r,
                         Stroke::new(
                             1.1_f32,
-                            Color32::from_rgba_unmultiplied(EMERALD.r(), EMERALD.g(), EMERALD.b(), ring_a),
+                            Color32::from_rgba_unmultiplied(ALERT_RED.r(), ALERT_RED.g(), ALERT_RED.b(), ring_a),
                         ),
                     );
-                    p.circle_filled(dot_c, 2.8, EMERALD);
+                    p.circle_filled(dot_c, 2.8, ALERT_RED);
                     ("Wired · Charging", INK_HIGH)
+                } else if self.snap.charging && mouse_full {
+                    p.circle_filled(dot_c, 4.6, active_dpi_dot.gamma_multiply(0.24));
+                    p.circle_filled(dot_c, 2.8, active_dpi_dot);
+                    ("Wired · Full", INK_HIGH)
                 } else if self.snap.mouse_online {
-                    p.circle_filled(dot_c, 4.4, Color32::from_white_alpha(32));
-                    p.circle_filled(dot_c, 2.7, INK_PURE);
+                    p.circle_filled(dot_c, 4.6, active_dpi_dot.gamma_multiply(0.24));
+                    p.circle_filled(dot_c, 2.8, active_dpi_dot);
                     let lbl = match self.snap.connection_kind {
                         ConnectionKind::Dongle4K => "4K Wireless",
                         ConnectionKind::Dongle1K => "1K Wireless",
@@ -1025,67 +2974,16 @@ impl FirmXApp {
                     };
                     (lbl, INK_DIM)
                 };
-                let low_bat_now = self.snap.low_battery_alert_active
-                    || (self.snap.receiver_connected
-                        && !self.snap.charging
-                        && self
-                            .snap
-                            .battery_pct
-                            .is_some_and(|p| p <= self.snap.low_battery_threshold.max(20)));
                 let status_galley = p.layout_no_wrap(
-                    format!("AJ139 Pro 4K · {status_label}"),
+                    format!("Ajazz · {status_label}"),
                     font_reg(11.4),
                     status_col,
                 );
-                let status_end_x = tier1_rect.left() + 66.0 + status_galley.size().x;
                 p.galley(
-                    pos2(tier1_rect.left() + 66.0, cy + 10.5 - status_galley.size().y * 0.5),
+                    pos2(tier1_rect.left() + 14.0, cy + 10.5 - status_galley.size().y * 0.5),
                     status_galley,
                     status_col,
                 );
-                if low_bat_now {
-                    let pulse = 0.5 - 0.5 * (t_anim / 1.2 * std::f32::consts::TAU).cos();
-                    let pill_rect = Rect::from_min_size(
-                        pos2(status_end_x + 8.0, cy + 2.5),
-                        vec2(76.0, 16.0),
-                    );
-                    p.rect_filled(
-                        pill_rect,
-                        CornerRadius::same(5),
-                        Color32::from_rgba_unmultiplied(
-                            239,
-                            68,
-                            68,
-                            (34.0 + 30.0 * pulse).round() as u8,
-                        ),
-                    );
-                    p.rect_stroke(
-                        pill_rect,
-                        CornerRadius::same(5),
-                        Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(
-                                239,
-                                68,
-                                68,
-                                (120.0 + 90.0 * pulse).round() as u8,
-                            ),
-                        ),
-                        StrokeKind::Inside,
-                    );
-                    p.circle_filled(
-                        pos2(pill_rect.left() + 9.0, pill_rect.center().y),
-                        2.5,
-                        lerp_color(ALERT_RED, Color32::from_rgb(252, 165, 165), pulse * 0.6),
-                    );
-                    p.text(
-                        pos2(pill_rect.left() + 16.0, pill_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        "Low Battery",
-                        font_med(9.4),
-                        Color32::from_rgb(254, 202, 202),
-                    );
-                }
 
                 // Right: Option A Unified Obsidian HUD Strip (Polling · Active DPI · Battery)
                 let card_h = 50.0_f32;
@@ -1226,36 +3124,15 @@ impl FirmXApp {
                         Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
                     );
 
-                    // --- Segment 1: Polling Rate + Animated Equalizer Bars ---
+                    // --- Segment 1: Polling Rate + Packet Tick Train ---
                     let poll_hz = self.snap.config.as_ref().map(|c| c.polling_hz);
-                    let eq_period = match poll_hz.unwrap_or(1000) {
-                        4000.. => 0.52_f32,
-                        2000.. => 0.88,
-                        1000.. => 1.15,
-                        _ => 1.45,
-                    };
-                    let eq_x0 = poll_rect.left() + 14.0;
-                    let eq_base_y = cy + 9.0;
-                    let eq_max_h = 18.0_f32;
-                    for (bi, &delay) in [0.0_f32, 0.18, 0.35, 0.12].iter().enumerate() {
-                        let (bh, bcol) = if is_active_online {
-                            let phase = (t_anim / eq_period + delay) * std::f32::consts::TAU;
-                            let scale = 0.35 + 0.65 * (0.5 - 0.5 * phase.cos());
-                            let alpha = (145.0 + 110.0 * scale).round() as u8;
-                            (eq_max_h * scale, Color32::from_white_alpha(alpha))
-                        } else {
-                            (eq_max_h * 0.25, INK_DIM.gamma_multiply(0.45))
-                        };
-                        let bx = eq_x0 + bi as f32 * 5.5;
-                        hp.rect_filled(
-                            Rect::from_min_max(
-                                pos2(bx, eq_base_y - bh),
-                                pos2(bx + 3.0, eq_base_y),
-                            ),
-                            CornerRadius::same(2),
-                            bcol,
-                        );
-                    }
+                    draw_hud_polling_gauge(
+                        hp,
+                        pos2(poll_rect.left() + 23.5, cy + 1.0),
+                        poll_hz,
+                        is_active_online,
+                        t_anim,
+                    );
 
                     let p_tx = poll_rect.left() + 43.0;
                     hp.text(
@@ -1475,37 +3352,59 @@ impl FirmXApp {
                         );
                         pct_x += 12.0;
                     }
-                    hp.text(
-                        pos2(pct_x, cy - 6.5),
-                        egui::Align2::LEFT_CENTER,
-                        pct_str,
-                        font_semi(16.5),
+                    let pct_galley = hp.layout_no_wrap(pct_str, font_semi(16.5), pct_col);
+                    let pct_w = pct_galley.size().x;
+                    hp.galley(
+                        pos2(pct_x, cy - 6.5 - pct_galley.size().y * 0.5),
+                        pct_galley,
                         pct_col,
                     );
 
-                    let v_str = self
-                        .snap
-                        .battery_mv
-                        .filter(|&v| v > 0)
-                        .map(|mv| {
-                            if self.snap.battery_settling && !self.snap.charging {
-                                format!("Updating · {:.3} V", mv as f32 / 1000.0)
-                            } else {
-                                format!("{:.3} V", mv as f32 / 1000.0)
-                            }
-                        })
-                        .unwrap_or_else(|| "-- V".to_string());
-                    hp.text(
-                        pos2(bx1, cy - 5.5),
-                        egui::Align2::RIGHT_CENTER,
-                        v_str,
-                        font_reg(10.2),
-                        if self.snap.battery_settling && !self.snap.charging {
-                            Color32::from_rgb(228, 228, 234)
-                        } else {
-                            INK_MID
-                        },
-                    );
+                    if self.snap.battery_settling && !self.snap.charging {
+                        // Crisp compact pill badge with generous >= 10 px clearance from battery %
+                        let badge_w = 56.0_f32;
+                        let avail_r = bx1 - (pct_x + pct_w + 10.0);
+                        if avail_r >= badge_w {
+                            let badge_r = Rect::from_min_size(
+                                pos2(bx1 - badge_w, cy - 14.5),
+                                vec2(badge_w, 16.0),
+                            );
+                            hp.rect_filled(badge_r, CornerRadius::same(8), BG_TRACK);
+                            hp.rect_stroke(
+                                badge_r,
+                                CornerRadius::same(8),
+                                Stroke::new(1.0_f32, BORDER_SUB),
+                                StrokeKind::Inside,
+                            );
+                            let dot_a = (0.35 + 0.65 * (0.5 + 0.5 * (t_anim * 3.8).sin())).clamp(0.0, 1.0);
+                            hp.circle_filled(
+                                pos2(badge_r.left() + 8.0, badge_r.center().y),
+                                2.2,
+                                INK_PURE.gamma_multiply(dot_a),
+                            );
+                            hp.text(
+                                pos2(badge_r.center().x + 4.0, badge_r.center().y),
+                                egui::Align2::CENTER_CENTER,
+                                "Updating",
+                                font_med(8.6),
+                                INK_HIGH,
+                            );
+                        }
+                    } else {
+                        let v_str = self
+                            .snap
+                            .battery_mv
+                            .filter(|&v| v > 0)
+                            .map(|mv| format!("{:.3} V", mv as f32 / 1000.0))
+                            .unwrap_or_else(|| "-- V".to_string());
+                        hp.text(
+                            pos2(bx1, cy - 5.5),
+                            egui::Align2::RIGHT_CENTER,
+                            v_str,
+                            font_reg(10.2),
+                            INK_MID,
+                        );
+                    }
 
                     // Option A: Thick 9 px Liquid Shimmer charging bar + bold animated crimson stripe low-battery bar
                     let bar_rect = Rect::from_min_max(
@@ -1866,20 +3765,7 @@ impl FirmXApp {
 
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                     ui.horizontal_centered(|ui| {
-                        let dfw = self
-                            .snap
-                            .dongle_identity
-                            .as_ref()
-                            .or(self.snap.identity.as_ref())
-                            .map(|i| i.dongle_fw_string())
-                            .unwrap_or_else(|| "--".into());
-                        let mfw = self.snap.mouse_fw.as_deref().unwrap_or("--");
-                        ui.label(txt_reg(
-                            format!("Mouse FW {mfw}   ·   Receiver FW {dfw}"),
-                            11.6,
-                            INK_MID,
-                        ));
-                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if footer_action_button(
                             ui,
                             "Refresh",
@@ -1887,14 +3773,31 @@ impl FirmXApp {
                             vec2(88.0, 26.0),
                             draw_icon_refresh,
                         )
-                        .on_hover_text("Re-read mouse & receiver status")
+                        .on_hover_text("Re-read mouse, headset, and RobX status")
                         .clicked()
                         {
                             self.clear_reverts();
                             self.led_synced_once = false;
                             self.send(UiCommand::RefreshAll);
+                            self.send_hs(HeadsetCommand::Refresh);
                         }
-                        ui.add_space(6.0);
+                        let hk_resp = footer_action_button(
+                            ui,
+                            "Hotkeys",
+                            false,
+                            vec2(92.0, 26.0),
+                            draw_icon_keyboard,
+                        );
+                        let hk_tip = if self.hs_draft.global_hotkeys_enabled {
+                            "View & toggle global keyboard shortcuts (Active)"
+                        } else {
+                            "View & toggle global keyboard shortcuts (Paused)"
+                        };
+                        if hk_resp.on_hover_text(hk_tip).clicked() {
+                            self.about_open = false;
+                            self.hotkeys_open = !self.hotkeys_open;
+                            self.hotkeys_opened_at = Some(Instant::now());
+                        }
                         let about_resp = footer_action_button(
                             ui,
                             "About",
@@ -1916,8 +3819,9 @@ impl FirmXApp {
                             _ => format!("About FirmX {APP_VERSION} & check for updates"),
                         };
                         if about_resp.on_hover_text(about_tip).clicked() {
+                            self.hotkeys_open = false;
                             self.about_open = !self.about_open;
-                            self.about_opened_at = Instant::now();
+                            self.about_opened_at = Some(Instant::now());
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1934,6 +3838,7 @@ impl FirmXApp {
                             {
                                 self.quitting.store(true, Ordering::SeqCst);
                                 self.send(UiCommand::Shutdown);
+                                self.send_hs(HeadsetCommand::Shutdown);
                                 if let Some(t) = &self.tray {
                                     t.destroy();
                                 }
@@ -1984,30 +3889,37 @@ impl FirmXApp {
         let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
         let slide_y = -14.0 * (1.0 - fade_in);
 
-        let (title, subtitle) = match tr.kind {
+        let (title, subtitle): (String, &'static str) = match tr.kind {
             TransitionKind::ChargingStarted => (
-                "Wired · Charging",
+                "Wired · Charging".to_string(),
                 "Live voltage & mouse settings synced",
             ),
             TransitionKind::UnpluggedToWireless(ConnectionKind::Dongle4K) => (
-                "Switched to 4K Wireless",
+                "Switched to 4K Wireless".to_string(),
                 "Cable unplugged, 4K receiver active",
             ),
             TransitionKind::UnpluggedToWireless(ConnectionKind::Dongle1K) => (
-                "Switched to 1K Wireless",
+                "Switched to 1K Wireless".to_string(),
                 "Cable unplugged, 1K receiver active",
             ),
             TransitionKind::UnpluggedToWireless(_) => (
-                "Connected",
+                "Connected".to_string(),
                 "Device ready",
             ),
             TransitionKind::Disconnected => (
-                "Device unplugged",
+                "Device unplugged".to_string(),
                 "Plug in your Wired cable or wireless receiver",
             ),
             TransitionKind::WokeUp => (
-                "Mouse awake",
+                "Mouse awake".to_string(),
                 "Settings & battery telemetry live",
+            ),
+            TransitionKind::LowBattery(pct) => (
+                match pct {
+                    Some(p) => format!("Low battery · {p}%"),
+                    None => "Low battery".to_string(),
+                },
+                "Plug in USB-C cable to charge your mouse",
             ),
         };
 
@@ -2015,9 +3927,16 @@ impl FirmXApp {
             .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 114.0 + slide_y))
             .interactable(false)
             .show(ctx, |ui| {
-                let bg = Color32::from_rgba_unmultiplied(15, 15, 18, (242.0 * alpha) as u8);
+                let bg = match tr.kind {
+                    TransitionKind::LowBattery(_) => {
+                        Color32::from_rgba_unmultiplied(24, 13, 15, (245.0 * alpha) as u8)
+                    }
+                    _ => Color32::from_rgba_unmultiplied(15, 15, 18, (242.0 * alpha) as u8),
+                };
                 let rim = match tr.kind {
-                    TransitionKind::Disconnected => ALERT_RED.gamma_multiply(0.65 * alpha),
+                    TransitionKind::Disconnected | TransitionKind::LowBattery(_) => {
+                        ALERT_RED.gamma_multiply(0.75 * alpha)
+                    }
                     TransitionKind::ChargingStarted => INK_PURE.gamma_multiply(0.45 * alpha),
                     _ => BORDER_STRONG.gamma_multiply(alpha),
                 };
@@ -2087,6 +4006,29 @@ impl FirmXApp {
                                         Stroke::new(1.2_f32, Color32::from_white_alpha(((1.0 - wave) * 150.0 * alpha) as u8)),
                                     );
                                     p.circle_filled(c, 3.5, INK_PURE.gamma_multiply(alpha));
+                                }
+                                TransitionKind::LowBattery(_) => {
+                                    let r1 = 5.0 + ease_out_cubic(wave) * 8.5;
+                                    p.circle_stroke(
+                                        c,
+                                        r1,
+                                        Stroke::new(1.3_f32, ALERT_RED.gamma_multiply((1.0 - wave) * 0.85 * alpha)),
+                                    );
+                                    // Crisp low-battery cell vector icon
+                                    let bat = Rect::from_center_size(pos2(c.x - 1.0, c.y), vec2(12.0, 7.6));
+                                    p.rect_stroke(
+                                        bat,
+                                        CornerRadius::same(2),
+                                        Stroke::new(1.3_f32, ALERT_RED.gamma_multiply(alpha)),
+                                        StrokeKind::Inside,
+                                    );
+                                    let nub = Rect::from_min_size(pos2(bat.right(), c.y - 2.0), vec2(2.0, 4.0));
+                                    p.rect_filled(nub, CornerRadius::same(1), ALERT_RED.gamma_multiply(alpha));
+                                    let bar = Rect::from_min_max(
+                                        pos2(bat.left() + 2.0, bat.top() + 2.0),
+                                        pos2(bat.left() + 4.4, bat.bottom() - 2.0),
+                                    );
+                                    p.rect_filled(bar, CornerRadius::same(1), ALERT_RED.gamma_multiply(alpha));
                                 }
                             }
 
@@ -2674,6 +4616,8 @@ impl FirmXApp {
         min_inner_h: f32,
     ) -> (Rect, f32) {
         let is_on = self.snap.dongle_led_on || self.snap.effect_running;
+        // 4K receiver light is unavailable on Wired mode (even after full charge unlocks Mouse LED!)
+        let rx_locked = self.snap.charging || self.snap.connection_kind == ConnectionKind::Wired;
 
         panel_card_equal(ui, min_inner_h, |ui| {
             // Header row: 4K RECEIVER | Apply/Cancel + power toggle
@@ -2681,7 +4625,7 @@ impl FirmXApp {
                 ui.set_min_height(26.0);
                 ui.label(txt_med("4K RECEIVER", 10.5, INK_DIM));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if connected && has_receiver_led && !self.snap.charging {
+                    if connected && has_receiver_led && !rx_locked {
                         let mut power = is_on;
                         if pill_toggle(ui, &mut power).changed() {
                             self.capture_dongle_revert();
@@ -2720,6 +4664,7 @@ impl FirmXApp {
                                         on: rev.was_on,
                                         rgb: rev.rgb,
                                         battery_mode: rev.battery_mode,
+                                        follow_dpi: rev.follow_dpi,
                                         battery_colors: rev.battery_colors,
                                         battery_brightness_pct: rev.battery_brightness_pct,
                                     });
@@ -2877,7 +4822,7 @@ impl FirmXApp {
                 ui.ctx().request_repaint();
             }
 
-            let glow_col = if self.snap.charging {
+            let glow_col = if rx_locked {
                 INK_DIM
             } else {
                 Color32::from_rgb(
@@ -2886,14 +4831,14 @@ impl FirmXApp {
                     self.display_glow_rgb[2].round().clamp(0.0, 255.0) as u8,
                 )
             };
-            let glow_alpha = if self.snap.charging {
+            let glow_alpha = if rx_locked {
                 0.0
             } else {
                 self.display_glow_alpha.clamp(0.0, 1.0)
             };
             let puck_lit = glow_alpha > 0.015;
 
-            ui.add_enabled_ui(connected && has_receiver_led && !self.snap.charging, |ui| {
+            ui.add_enabled_ui(connected && has_receiver_led && !rx_locked, |ui| {
                 // Obsidian 4K Receiver Puck Hero Stage (matched 82 px height with mouse stage)
                 Frame::NONE
                     .fill(BG_STAGE)
@@ -2917,6 +4862,8 @@ impl FirmXApp {
                             );
                             let headline = if self.snap.charging {
                                 "Off  ·  Charging".to_string()
+                            } else if rx_locked {
+                                "Unavailable  ·  Wired".to_string()
                             } else if self.led_effect == LedEffect::Rainbow {
                                 if !self.snap.effect_running {
                                     "Rainbow (Beta)  ·  Stopped".to_string()
@@ -2953,6 +4900,8 @@ impl FirmXApp {
                             };
                             let detail = if self.snap.charging {
                                 "Receiver turns off while mouse charges"
+                            } else if rx_locked {
+                                "Receiver LED is paused in wired mode"
                             } else if self.led_effect == LedEffect::Rainbow {
                                 if self.snap.effect_running {
                                     "Driven over USB (pauses while moving)"
@@ -2970,7 +4919,7 @@ impl FirmXApp {
                             } else {
                                 "Light off"
                             };
-                            let sub_note = if self.snap.charging {
+                            let sub_note = if rx_locked {
                                 "Unplug to resume receiver light".to_string()
                             } else if self.led_effect == LedEffect::Rainbow {
                                 format!(
@@ -2989,7 +4938,7 @@ impl FirmXApp {
                             let hp = ui.painter();
                             let show_rx_dot = connected
                                 && has_receiver_led
-                                && !self.snap.charging
+                                && !rx_locked
                                 && (is_on || self.led_effect == LedEffect::Battery);
                             let hl_x = if show_rx_dot {
                                 let dc = pos2(text_x + 5.0, cy - 22.0);
@@ -3408,6 +5357,19 @@ impl FirmXApp {
                                     INK_DIM,
                                 ));
                             });
+                            ui.add_space(6.0);
+                            let mut follow_dpi = self.snap.dongle_follow_dpi;
+                            if toggle_row_desc(
+                                ui,
+                                "Match mouse DPI color",
+                                "Automatically updates the 4K receiver when DPI changes.",
+                                &mut follow_dpi,
+                            ) {
+                                self.send(UiCommand::SetDongleFollowDpi {
+                                    enabled: follow_dpi,
+                                    brightness_pct: self.led_brightness_pct,
+                                });
+                            }
                         }
                     },
                 );
@@ -3449,6 +5411,11 @@ impl FirmXApp {
                                     self.set_dongle_desired_on(true);
                                     self.push_dongle_battery_now();
                                 }
+                            } else if self.snap.dongle_follow_dpi {
+                                self.send(UiCommand::SetDongleFollowDpi {
+                                    enabled: true,
+                                    brightness_pct: self.led_brightness_pct,
+                                });
                             } else {
                                 if self.led_effect == LedEffect::Solid || self.snap.effect_running {
                                     self.set_dongle_desired_on(true);
@@ -3481,6 +5448,11 @@ impl FirmXApp {
                             self.set_dongle_desired_on(true);
                             self.push_dongle_battery_now();
                         }
+                    } else if self.snap.dongle_follow_dpi {
+                        self.send(UiCommand::SetDongleFollowDpi {
+                            enabled: true,
+                            brightness_pct: self.led_brightness_pct,
+                        });
                     } else {
                         if self.led_effect == LedEffect::Solid || self.snap.effect_running {
                             self.set_dongle_desired_on(true);
@@ -3955,6 +5927,7 @@ impl FirmXApp {
                                     self.draft.dpi_count = rev.count;
                                     self.draft.dpi_active = rev.active;
                                     self.draft.dpi_stages = rev.stages;
+                                    self.split_xy_dpi = rev.stages.iter().any(|st| st.x != st.y);
                                     self.dpi_color_picker_pending = false;
                                     self.push_dpi_now();
                                     self.show_toast("DPI stages reverted.", false);
@@ -3990,7 +5963,10 @@ impl FirmXApp {
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
-                    pill_toggle_sm(ui, &mut self.split_xy_dpi);
+                    let mut split_xy = self.split_xy_dpi;
+                    if pill_toggle_sm(ui, &mut split_xy).changed() {
+                        self.set_split_xy_dpi(split_xy);
+                    }
                     ui.label(txt_reg("Split X/Y", 11.4, INK_MID));
                 });
             });
@@ -4798,10 +6774,10 @@ impl FirmXApp {
         const PIN_COORDS: [(f32, f32, &str); 6] = [
             (-0.46, 0.16, "Primary front left"),
             (0.46, 0.16, "Primary front right"),
-            (0.0, 0.239, "Scroll wheel press"),
-            (-0.98, 0.42, "Left thumb rear"),
-            (-0.98, 0.345, "Left thumb front"),
-            (0.0, 0.371, "Below scroll wheel"),
+            (0.0, 0.240, "Scroll wheel press"),
+            (-0.98, 0.455, "Left thumb rear"),
+            (-0.98, 0.382, "Left thumb front"),
+            (0.0, 0.381, "Below scroll wheel"),
         ];
 
         panel_card_equal(ui, min_inner_h, |ui| {
@@ -5093,8 +7069,16 @@ impl FirmXApp {
         if avail >= 680.0 {
             let col_w = ((avail - gap) * 0.5).floor();
             let min_h = self.cached_row_h("system_row");
+            let card_mins = [
+                self.cached_row_h("sys_c1"),
+                self.cached_row_h("sys_c2"),
+                self.cached_row_h("sys_c3"),
+                self.cached_row_h("sys_c4"),
+            ];
             let mut nat_l = 0.0_f32;
             let mut nat_r = 0.0_f32;
+            let mut l_cards = [0.0_f32; 4];
+            let mut r_cards = [0.0_f32; 4];
 
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -5104,7 +7088,8 @@ impl FirmXApp {
                     |ui| {
                         ui.set_min_width(col_w);
                         ui.set_max_width(col_w);
-                        (left_rect, nat_l) = self.ui_system_stability_card(ui, online, min_h);
+                        (left_rect, nat_l, l_cards) =
+                            self.ui_system_stability_card(ui, online, min_h, card_mins);
                     },
                 );
                 ui.add_space(gap);
@@ -5114,15 +7099,19 @@ impl FirmXApp {
                     |ui| {
                         ui.set_min_width(col_w);
                         ui.set_max_width(col_w);
-                        (right_rect, nat_r) = self.ui_system_maintenance_card(ui, online, min_h);
+                        (right_rect, nat_r, r_cards) =
+                            self.ui_system_maintenance_card(ui, online, min_h, card_mins);
                     },
                 );
             });
+            for (i, key) in ["sys_c1", "sys_c2", "sys_c3", "sys_c4"].iter().enumerate() {
+                self.sync_row_height(ui.ctx(), key, l_cards[i], r_cards[i]);
+            }
             self.sync_row_height(ui.ctx(), "system_row", nat_l, nat_r);
         } else {
-            (left_rect, _) = self.ui_system_stability_card(ui, online, 0.0);
+            (left_rect, _, _) = self.ui_system_stability_card(ui, online, 0.0, [0.0; 4]);
             ui.add_space(14.0);
-            (right_rect, _) = self.ui_system_maintenance_card(ui, online, 0.0);
+            (right_rect, _, _) = self.ui_system_maintenance_card(ui, online, 0.0, [0.0; 4]);
         }
 
         ui.add_space(12.0);
@@ -5140,26 +7129,23 @@ impl FirmXApp {
             return;
         }
 
-        let t = (self.about_opened_at.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
+        let t = self
+            .about_opened_at
+            .map(|o| (o.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
         if t < 1.0 {
             ctx.request_repaint();
         }
         let ease = ease_out_cubic(t);
         let screen = ctx.screen_rect();
 
-        // Dimmed backdrop covering entire window (click outside card to close)
+        // Invisible full-window click catcher so opening About never darkens the UI behind it
         let mut close_clicked = false;
         egui::Area::new(egui::Id::new("firmx_about_backdrop"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let resp = ui.allocate_exact_size(screen.size(), Sense::click()).1;
-                let bg_alpha = (165.0 * ease).round() as u8;
-                ui.painter().rect_filled(
-                    screen,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, bg_alpha),
-                );
                 if resp.clicked() {
                     close_clicked = true;
                 }
@@ -5183,14 +7169,14 @@ impl FirmXApp {
             .show(ctx, |ui| {
                 Frame::NONE
                     .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUB))
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                     .corner_radius(CornerRadius::same(16))
                     .inner_margin(Margin::same(22))
                     .shadow(egui::Shadow {
-                        offset: [0, 12],
-                        blur: 32,
+                        offset: [0, 14],
+                        blur: 36,
                         spread: 0,
-                        color: Color32::from_black_alpha(150),
+                        color: Color32::from_black_alpha(190),
                     })
                     .show(ui, |ui| {
                         ui.set_width(card_w - 44.0);
@@ -5216,7 +7202,7 @@ impl FirmXApp {
                                         });
                                 });
                                 ui.label(txt_reg(
-                                    "Multi-device Windows suite (currently AJ139 Pro 4K)",
+                                    "AJ139 Pro 4K · Studio Pro WHG03P · RobX Audio",
                                     11.4,
                                     INK_MID,
                                 ));
@@ -5408,6 +7394,346 @@ impl FirmXApp {
         }
     }
 
+    fn ui_hotkeys_modal(&mut self, ctx: &egui::Context) {
+        if !self.hotkeys_open {
+            self.hotkey_capture_key = None;
+            return;
+        }
+        // Handle live key capture before checking Escape-to-close!
+        if let Some(cap_key) = self.hotkey_capture_key.clone() {
+            let mut captured: Option<crate::audio_dsp::HotkeyBinding> = None;
+            let mut cancelled = false;
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::Escape) {
+                    cancelled = true;
+                    return;
+                }
+                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                let alt = i.modifiers.alt;
+                let shift = i.modifiers.shift;
+                if !(ctrl || alt || shift) {
+                    return;
+                }
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } = *ev
+                    {
+                        if let Some(vk) = egui_key_to_win32_vk(key) {
+                            captured = Some(crate::audio_dsp::HotkeyBinding {
+                                ctrl,
+                                alt,
+                                shift,
+                                win: false,
+                                vk,
+                            });
+                            break;
+                        }
+                    }
+                }
+            });
+            if cancelled {
+                self.hotkey_capture_key = None;
+            } else if let Some(binding) = captured {
+                self.hotkey_capture_key = None;
+                self.hs_draft.hotkeys.insert(cap_key.clone(), binding);
+                self.send_hs(HeadsetCommand::SetHotkeyBinding {
+                    key: cap_key,
+                    binding,
+                });
+            }
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.hotkeys_open = false;
+            return;
+        }
+
+        let t = self
+            .hotkeys_opened_at
+            .map(|o| (o.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+        let ease = ease_out_cubic(t);
+        let screen = ctx.screen_rect();
+
+        let mut close_clicked = false;
+        egui::Area::new(egui::Id::new("firmx_hotkeys_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_exact_size(screen.size(), Sense::click()).1;
+                if resp.clicked() {
+                    if self.hotkey_capture_key.is_some() {
+                        self.hotkey_capture_key = None;
+                    } else {
+                        close_clicked = true;
+                    }
+                }
+            });
+
+        let conflicts = self
+            .tray
+            .as_ref()
+            .map(|tr| tr.hotkey_conflicts())
+            .unwrap_or_default();
+        let slide_y = (1.0 - ease) * 10.0;
+        let card_w = 516.0_f32.min((screen.width() - 40.0).max(360.0));
+        let mut next_capture: Option<String> = self.hotkey_capture_key.clone();
+        let mut reset_defaults = false;
+
+        egui::Area::new(egui::Id::new("firmx_hotkeys_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, slide_y))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::same(22))
+                    .shadow(egui::Shadow {
+                        offset: [0, 14],
+                        blur: 36,
+                        spread: 0,
+                        color: Color32::from_black_alpha(190),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 44.0);
+
+                        // Header
+                        ui.horizontal(|ui| {
+                            let (badge_rect, _) =
+                                ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+                            ui.painter().rect_filled(badge_rect, CornerRadius::same(10), BG_TRACK);
+                            ui.painter().rect_stroke(
+                                badge_rect,
+                                CornerRadius::same(10),
+                                Stroke::new(1.0_f32, BORDER_STRONG),
+                                StrokeKind::Inside,
+                            );
+                            draw_icon_keyboard(ui.painter(), badge_rect.center(), INK_PURE);
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(txt_semi("Global Hotkeys", 16.5, INK_PURE));
+                                ui.label(txt_reg(
+                                    "Click any shortcut to rebind · checks FirmX, Win11 & other apps",
+                                    10.8,
+                                    INK_MID,
+                                ));
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                                let (xr, xresp) =
+                                    ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                                if xresp.hovered() {
+                                    ui.painter().rect_filled(
+                                        xr,
+                                        CornerRadius::same(6),
+                                        BG_HOVER,
+                                    );
+                                }
+                                let xc = xr.center();
+                                let xcol = if xresp.hovered() { INK_PURE } else { INK_DIM };
+                                ui.painter().line_segment(
+                                    [pos2(xc.x - 4.0, xc.y - 4.0), pos2(xc.x + 4.0, xc.y + 4.0)],
+                                    Stroke::new(1.4_f32, xcol),
+                                );
+                                ui.painter().line_segment(
+                                    [pos2(xc.x + 4.0, xc.y - 4.0), pos2(xc.x - 4.0, xc.y + 4.0)],
+                                    Stroke::new(1.4_f32, xcol),
+                                );
+                                if xresp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    close_clicked = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(14.0);
+                        for group_name in ["ROBX AUDIO", "AJ139 PRO 4K MOUSE", "HEADPHONES & SYSTEM"] {
+                            inset_system_card(ui, |ui| {
+                                ui.label(txt_med(group_name, 9.8, INK_DIM));
+                                ui.add_space(7.0);
+                                let mut row_i = 0usize;
+                                for spec in crate::audio_dsp::HOTKEY_SPECS
+                                    .iter()
+                                    .filter(|s| s.group == group_name)
+                                {
+                                    if row_i > 0 {
+                                        let (dr, _) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 5.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().line_segment(
+                                            [pos2(dr.left(), dr.center().y), pos2(dr.right(), dr.center().y)],
+                                            Stroke::new(1.0_f32, BORDER_HAIR),
+                                        );
+                                    }
+                                    row_i += 1;
+                                    let capturing = next_capture.as_deref() == Some(spec.key);
+                                    let bind = self.hs_draft.hotkey_for(spec.key);
+                                    let conflict = conflicts.get(spec.key);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(ui.available_width(), 24.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_min_height(24.0);
+                                            ui.label(txt_reg(spec.label, 11.2, INK_HIGH));
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let parts = bind.display_parts();
+                                                let pill_label = if capturing {
+                                                    "Press keys...".to_string()
+                                                } else {
+                                                    parts.join(" + ")
+                                                };
+                                                let pill_w = if capturing {
+                                                    96.0
+                                                } else {
+                                                    (pill_label.len() as f32 * 6.4 + 18.0).clamp(86.0, 152.0)
+                                                };
+                                                let (pr, presp) = ui.allocate_exact_size(
+                                                    vec2(pill_w, 22.0),
+                                                    Sense::click(),
+                                                );
+                                                let phov = presp.hovered();
+                                                if phov {
+                                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                }
+                                                let fill = if capturing {
+                                                    INK_PURE
+                                                } else if phov {
+                                                    BG_HOVER
+                                                } else {
+                                                    BG_TRACK
+                                                };
+                                                let stroke = if capturing {
+                                                    INK_PURE
+                                                } else if conflict.is_some() {
+                                                    ALERT_RED
+                                                } else if phov {
+                                                    INK_HIGH
+                                                } else {
+                                                    BORDER_STRONG
+                                                };
+                                                ui.painter().rect_filled(pr, CornerRadius::same(6), fill);
+                                                ui.painter().rect_stroke(
+                                                    pr,
+                                                    CornerRadius::same(6),
+                                                    Stroke::new(1.0_f32, stroke),
+                                                    StrokeKind::Inside,
+                                                );
+                                                ui.painter().text(
+                                                    pr.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    pill_label,
+                                                    font_semi(9.6),
+                                                    if capturing { INK_ON_LIGHT } else { INK_PURE },
+                                                );
+                                                let tip = if capturing {
+                                                    "Press Ctrl/Alt/Shift + key to bind (Esc cancels)".to_string()
+                                                } else {
+                                                    format!("Click to change (default: {})", spec.default.display_string())
+                                                };
+                                                if presp.on_hover_text(tip).clicked() {
+                                                    next_capture = if capturing {
+                                                        None
+                                                    } else {
+                                                        Some(spec.key.to_string())
+                                                    };
+                                                }
+                                                if let Some(cf) = conflict {
+                                                    let (tag, tip_cf) = match cf {
+                                                        crate::tray::HotkeyConflict::Duplicate(other) => (
+                                                            "DUP",
+                                                            format!("Duplicate shortcut with '{other}' inside FirmX"),
+                                                        ),
+                                                        crate::tray::HotkeyConflict::Win11Reserved => (
+                                                            "WIN11",
+                                                            "Conflicts with a reserved Windows 11 system shortcut".to_string(),
+                                                        ),
+                                                        crate::tray::HotkeyConflict::TakenByApp => (
+                                                            "IN USE",
+                                                            "Already registered by another running app (e.g. Discord/NVIDIA/browser)".to_string(),
+                                                        ),
+                                                    };
+                                                    let cr_w = if tag.len() >= 6 { 42.0 } else { 36.0 };
+                                                    let (cr, cresp) = ui.allocate_exact_size(vec2(cr_w, 16.0), Sense::hover());
+                                                    ui.painter().rect_filled(cr, CornerRadius::same(4), ALERT_RED.gamma_multiply(0.18));
+                                                    ui.painter().rect_stroke(cr, CornerRadius::same(4), Stroke::new(0.8_f32, ALERT_RED.gamma_multiply(0.8)), StrokeKind::Inside);
+                                                    ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, tag, font_semi(7.8), ALERT_RED);
+                                                    let _ = cresp.on_hover_text(tip_cf);
+                                                }
+                                            });
+                                        },
+                                    );
+                                }
+                            });
+                            ui.add_space(8.0);
+                        }
+
+                        if !conflicts.is_empty() {
+                            ui.label(txt_reg(
+                                format!(
+                                    "{} shortcut conflict(s) detected. Click any highlighted pill to rebind.",
+                                    conflicts.len()
+                                ),
+                                10.2,
+                                ALERT_RED,
+                            ));
+                            ui.add_space(8.0);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let mut hk_on = self.hs_draft.global_hotkeys_enabled;
+                            if pill_toggle_sm(ui, &mut hk_on).changed() {
+                                self.hs_draft.global_hotkeys_enabled = hk_on;
+                                self.send_hs(HeadsetCommand::SetGlobalHotkeysEnabled(hk_on));
+                            }
+                            ui.add_space(7.0);
+                            ui.label(txt_med(
+                                if hk_on {
+                                    "Global hotkeys active"
+                                } else {
+                                    "Global hotkeys paused"
+                                },
+                                11.2,
+                                if hk_on { INK_PURE } else { INK_DIM },
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if outline_button(ui, "Close", vec2(74.0, 28.0)).clicked() {
+                                    close_clicked = true;
+                                }
+                                if outline_button(ui, "Reset Defaults", vec2(104.0, 28.0))
+                                    .on_hover_text("Restore all 10 shortcuts to their default key combinations")
+                                    .clicked()
+                                {
+                                    reset_defaults = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        self.hotkey_capture_key = next_capture;
+        if reset_defaults {
+            self.hotkey_capture_key = None;
+            self.hs_draft.hotkeys = crate::audio_dsp::default_hotkey_bindings();
+            self.send_hs(HeadsetCommand::ResetHotkeyBindings);
+        }
+        if close_clicked {
+            self.hotkey_capture_key = None;
+            self.hotkeys_open = false;
+        }
+    }
+
     fn ui_system_windows_pointer_card(&mut self, ui: &mut Ui) {
         panel_card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -5548,7 +7874,8 @@ impl FirmXApp {
         ui: &mut Ui,
         online: bool,
         min_inner_h: f32,
-    ) -> (Rect, f32) {
+        card_mins: [f32; 4],
+    ) -> (Rect, f32, [f32; 4]) {
         let usb_ok = self.diag.loaded
             && self.diag.usb_sleep_count == 0
             && !self.diag.usb_selective_suspend_on;
@@ -5556,8 +7883,9 @@ impl FirmXApp {
         let sleep_secs = self.snap.config.as_ref().map(|c| c.sleep_seconds);
         let sleep_ok = sleep_secs.is_some_and(|s| s >= 120);
         let all_good = usb_ok && old_off && sleep_secs.is_none_or(|_| sleep_ok);
+        let mut nat_cards = [0.0_f32; 4];
 
-        panel_card_equal(ui, min_inner_h, |ui| {
+        let (rect, nat_h) = panel_card_equal(ui, min_inner_h, |ui| {
             ui.horizontal(|ui| {
                 ui.label(txt_med("WIRELESS & DISCONNECT PROTECTION", 10.5, INK_DIM));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5571,7 +7899,7 @@ impl FirmXApp {
             ui.add_space(12.0);
 
             // 1. USB power saving
-            inset_system_card(ui, |ui| {
+            nat_cards[0] = inset_system_card_equal(ui, card_mins[0], |ui| {
                 system_tile_row(
                     ui,
                     if usb_ok { 80.0 } else { 158.0 },
@@ -5648,7 +7976,7 @@ impl FirmXApp {
 
             // 2. Long Range / Stronger Signal
             let lr_on = self.snap.config.as_ref().is_some_and(|c| c.long_range);
-            inset_system_card(ui, |ui| {
+            nat_cards[1] = inset_system_card_equal(ui, card_mins[1], |ui| {
                 system_tile_row(
                     ui,
                     48.0,
@@ -5677,7 +8005,7 @@ impl FirmXApp {
             ui.add_space(10.0);
 
             // 3. Mouse sleep timer
-            inset_system_card(ui, |ui| {
+            nat_cards[2] = inset_system_card_equal(ui, card_mins[2], |ui| {
                 system_tile_row(
                     ui,
                     88.0,
@@ -5737,7 +8065,7 @@ impl FirmXApp {
             ui.add_space(10.0);
 
             // 4. Legacy official app
-            inset_system_card(ui, |ui| {
+            nat_cards[3] = inset_system_card_equal(ui, card_mins[3], |ui| {
                 system_tile_row(
                     ui,
                     80.0,
@@ -5767,7 +8095,8 @@ impl FirmXApp {
                     },
                 );
             });
-        })
+        });
+        (rect, nat_h, nat_cards)
     }
 
     fn ui_system_maintenance_card(
@@ -5775,22 +8104,31 @@ impl FirmXApp {
         ui: &mut Ui,
         online: bool,
         min_inner_h: f32,
-    ) -> (Rect, f32) {
-        panel_card_equal(ui, min_inner_h, |ui| {
+        card_mins: [f32; 4],
+    ) -> (Rect, f32, [f32; 4]) {
+        let mut nat_cards = [0.0_f32; 4];
+        let (rect, nat_h) = panel_card_equal(ui, min_inner_h, |ui| {
             ui.horizontal(|ui| {
                 ui.label(txt_med("BATTERY PROTECTION, STARTUP & FIRMWARE", 10.5, INK_DIM));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(txt_reg("Windows & tray", 10.8, INK_DIM));
+                    status_badge_neutral(ui, "Windows & Tray");
                 });
             });
             ui.add_space(12.0);
 
-            // 1. Low-battery alert
+            // 1. Low-battery alert (compact inline threshold dropdown + test button mirroring Card 1 left!)
             let thr = self.snap.low_battery_threshold;
-            inset_system_card(ui, |ui| {
+            let short_thr = if thr == 0 {
+                "Off".to_string()
+            } else {
+                format!("{thr}%")
+            };
+            nat_cards[0] = inset_system_card_equal(ui, card_mins[0], |ui| {
+                let mut next_thr = thr;
+                let mut thr_changed = false;
                 system_tile_row(
                     ui,
-                    88.0,
+                    154.0,
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.label(txt_med("Low battery alert", 13.0, INK_PURE));
@@ -5801,16 +8139,18 @@ impl FirmXApp {
                         ));
                     },
                     |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().interact_size.y = 28.0;
                         if self.snap.low_battery_alert_active {
                             let lbl = if self.snap.low_battery_test_active {
-                                "Stop test"
+                                "Stop"
                             } else {
                                 "Dismiss"
                             };
-                            if primary_button(ui, lbl, vec2(80.0, 28.0)).clicked() {
+                            if primary_button(ui, lbl, vec2(66.0, 28.0)).clicked() {
                                 self.send(UiCommand::DismissLowBatteryAlert);
                             }
-                        } else if outline_button(ui, "Test alert", vec2(80.0, 28.0))
+                        } else if outline_button(ui, "Test", vec2(60.0, 28.0))
                             .on_hover_text(
                                 "Preview a 4-second Windows notification and red blink on your mouse & 4K receiver",
                             )
@@ -5818,26 +8158,18 @@ impl FirmXApp {
                         {
                             self.send(UiCommand::TestLowBatteryAlert);
                         }
+                        egui::ComboBox::from_id_salt("low_bat_combo")
+                            .width(78.0)
+                            .selected_text(short_thr)
+                            .show_ui(ui, |ui| {
+                                for &(val, label) in LOW_BATTERY_OPTIONS {
+                                    if ui.selectable_value(&mut next_thr, val, label).changed() {
+                                        thr_changed = true;
+                                    }
+                                }
+                            });
                     },
                 );
-                ui.add_space(9.0);
-                let selected_lbl = LOW_BATTERY_OPTIONS
-                    .iter()
-                    .find(|(v, _)| *v == thr)
-                    .map(|(_, l)| *l)
-                    .unwrap_or("20% (Recommended)");
-                let mut next_thr = thr;
-                let mut thr_changed = false;
-                egui::ComboBox::from_id_salt("low_bat_combo")
-                    .width(ui.available_width())
-                    .selected_text(selected_lbl)
-                    .show_ui(ui, |ui| {
-                        for &(val, label) in LOW_BATTERY_OPTIONS {
-                            if ui.selectable_value(&mut next_thr, val, label).changed() {
-                                thr_changed = true;
-                            }
-                        }
-                    });
                 if thr_changed {
                     self.commit_other_reverts(None);
                     self.send(UiCommand::SetLowBatteryThreshold(next_thr));
@@ -5846,7 +8178,7 @@ impl FirmXApp {
             ui.add_space(10.0);
 
             // 2. Start with Windows
-            inset_system_card(ui, |ui| {
+            nat_cards[1] = inset_system_card_equal(ui, card_mins[1], |ui| {
                 system_tile_row(
                     ui,
                     48.0,
@@ -5891,7 +8223,7 @@ impl FirmXApp {
                 .map(|i| i.dongle_fw_string())
                 .unwrap_or_else(|| "--".into());
             let mfw = self.snap.mouse_fw.as_deref().unwrap_or("--");
-            inset_system_card(ui, |ui| {
+            nat_cards[2] = inset_system_card_equal(ui, card_mins[2], |ui| {
                 system_tile_row(
                     ui,
                     98.0,
@@ -5917,7 +8249,7 @@ impl FirmXApp {
             ui.add_space(10.0);
 
             // 4. Backup & diagnostics
-            inset_system_card(ui, |ui| {
+            nat_cards[3] = inset_system_card_equal(ui, card_mins[3], |ui| {
                 system_tile_row(
                     ui,
                     156.0,
@@ -5970,7 +8302,8 @@ impl FirmXApp {
                     },
                 );
             });
-        })
+        });
+        (rect, nat_h, nat_cards)
     }
 
     fn update_responsive_zoom(&mut self, ctx: &egui::Context) {
@@ -6015,6 +8348,88 @@ impl eframe::App for FirmXApp {
             self.show_toast(err, true);
         }
         self.flush_release_updates(ctx);
+        let audio_view_active = is_own_window_visible()
+            && matches!(self.active_device, ActiveDevice::RobX | ActiveDevice::Headset);
+        let app_mixer_active = is_own_window_visible()
+            && self.active_device == ActiveDevice::RobX
+            && self.robx_tab == RobXTab::AppMixer;
+        set_headset_meters_active(audio_view_active);
+        set_app_mixer_active(app_mixer_active);
+
+        // Zero-lag instant attack + fluid 60 fps release ballistics for Output, Mic & App Mixer
+        let meter_dt = self.last_frame_at.elapsed().as_secs_f32().clamp(0.001, 0.1);
+        let target_out = if self.hs_snap.render_muted || !self.hs_snap.robx_has_output {
+            0.0
+        } else {
+            self.hs_snap.output_peak.clamp(0.0, 1.0)
+        };
+        let target_mic = if self.hs_snap.capture_muted || self.hs_snap.capture_guid.is_none() {
+            0.0
+        } else {
+            self.hs_snap.mic_peak.clamp(0.0, 1.0)
+        };
+        let smooth_vu = |cur: &mut f32, target: f32, dt: f32| {
+            // Instant attack (6 ms -> >93% on frame 1, zero perceptible delay); silky 95 ms release
+            let tau = if target > *cur { 0.006_f32 } else { 0.095_f32 };
+            let alpha = 1.0 - (-dt / tau).exp();
+            *cur += (target - *cur) * alpha;
+            if *cur < 0.0008 && target < 0.0008 {
+                *cur = 0.0;
+            }
+        };
+        let smooth_spec = |cur: &mut f32, target: f32, dt: f32| {
+            // Snappier spectrum ballistics so beats hit immediately (4 ms attack, 55 ms release)
+            let tau = if target > *cur { 0.004_f32 } else { 0.055_f32 };
+            let alpha = 1.0 - (-dt / tau).exp();
+            *cur += (target - *cur) * alpha;
+            if *cur < 0.0008 && target < 0.0008 {
+                *cur = 0.0;
+            }
+        };
+        smooth_vu(&mut self.display_out_peak, target_out, meter_dt);
+        smooth_vu(&mut self.display_mic_peak, target_mic, meter_dt);
+        let mut spec_moving = false;
+        for i in 0..10 {
+            let tgt = if self.hs_snap.render_muted || !self.hs_snap.robx_has_output {
+                0.0
+            } else {
+                self.hs_snap.spectrum_bins[i].clamp(0.0, 1.0)
+            };
+            smooth_spec(&mut self.display_spectrum[i], tgt, meter_dt);
+            if self.display_spectrum[i] > 0.004 || tgt > 0.004 {
+                spec_moving = true;
+            }
+        }
+        let mut app_meters_moving = false;
+        if app_mixer_active {
+            for sess in &self.hs_snap.app_sessions {
+                let key = (sess.pid, sess.is_system);
+                let tgt = if sess.muted || self.hs_snap.render_muted {
+                    0.0
+                } else {
+                    sess.peak.clamp(0.0, 1.0)
+                };
+                let cur = self.display_app_peaks.entry(key).or_insert(0.0);
+                smooth_vu(cur, tgt, meter_dt);
+                if *cur > 0.001 || tgt > 0.001 {
+                    app_meters_moving = true;
+                }
+            }
+            self.display_app_peaks.retain(|k, _| {
+                self.hs_snap
+                    .app_sessions
+                    .iter()
+                    .any(|s| s.pid == k.0 && s.is_system == k.1)
+            });
+        }
+        let audio_meters_moving = audio_view_active
+            && (self.display_out_peak > 0.001
+                || self.display_mic_peak > 0.001
+                || target_out > 0.001
+                || target_mic > 0.001
+                || spec_moving
+                || app_meters_moving);
+        self.ui_device_rail(ctx);
         self.ui_top_bar(ctx);
         self.ui_bottom_bar(ctx);
 
@@ -6041,64 +8456,78 @@ impl eframe::App for FirmXApp {
                             ui.set_max_width(content_w);
 
                             // Smooth micro-slide entrance when switching pages
-                            let tab_t = (self.tab_switched_at.elapsed().as_secs_f32() / 0.18)
-                                .clamp(0.0, 1.0);
+                            let tab_t = self
+                                .tab_switched_at
+                                .map(|o| (o.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0))
+                                .unwrap_or(1.0);
                             if tab_t < 1.0 {
                                 let slide = (1.0 - ease_out_cubic(tab_t)) * 8.0;
                                 ui.add_space(slide);
                                 ctx.request_repaint();
                             }
 
-                            if self.snap.low_battery_alert_active {
-                                Frame::NONE
-                                    .fill(Color32::from_rgb(28, 12, 13))
-                                    .stroke(Stroke::new(1.0_f32, ALERT_RED.gamma_multiply(0.65)))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(16, 12))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 0.0;
-                                            let (r, _) = ui.allocate_exact_size(
-                                                vec2(10.0, 10.0),
-                                                Sense::hover(),
-                                            );
-                                            ui.painter().circle_filled(r.center(), 3.6, ALERT_RED);
-                                            ui.add_space(10.0);
-                                            let msg = if self.snap.low_battery_test_active {
-                                                "Testing low-battery alert: mouse & 4K receiver blinking red (auto-restores in 4s)."
-                                            } else {
-                                                "Battery low: mouse & receiver blinking red. Plug in to charge."
-                                            };
-                                            ui.label(txt_med(msg, 12.2, INK_PURE));
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    let btn = if self.snap.low_battery_test_active {
-                                                        "Stop test"
-                                                    } else {
-                                                        "Dismiss"
-                                                    };
-                                                    if outline_button(ui, btn, vec2(80.0, 26.0))
-                                                        .clicked()
-                                                    {
-                                                        self.send(
-                                                            UiCommand::DismissLowBatteryAlert,
-                                                        );
-                                                    }
-                                                    ui.add_space(12.0);
-                                                },
-                                            );
+                            match self.active_device {
+                                ActiveDevice::RobX => match self.robx_tab {
+                                    RobXTab::Rob3D => self.ui_robx_3d(ui),
+                                    RobXTab::Equalizer => self.ui_robx_equalizer(ui),
+                                    RobXTab::MicStudio => self.ui_robx_mic_studio(ui),
+                                    RobXTab::AppMixer => self.ui_robx_app_mixer(ui),
+                                    RobXTab::Engine => self.ui_robx_engine(ui),
+                                },
+                                ActiveDevice::Headset => self.ui_whg03p_hardware(ui),
+                                ActiveDevice::Mouse => {
+                                if self.snap.low_battery_alert_active {
+                                    Frame::NONE
+                                        .fill(Color32::from_rgb(28, 12, 13))
+                                        .stroke(Stroke::new(1.0_f32, ALERT_RED.gamma_multiply(0.65)))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(16, 12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                let (r, _) = ui.allocate_exact_size(
+                                                    vec2(10.0, 10.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(r.center(), 3.6, ALERT_RED);
+                                                ui.add_space(10.0);
+                                                let msg = if self.snap.low_battery_test_active {
+                                                    "Testing low-battery alert: mouse & 4K receiver blinking red (auto-restores in 4s)."
+                                                } else {
+                                                    "Battery low: mouse & receiver blinking red. Plug in to charge."
+                                                };
+                                                ui.label(txt_med(msg, 12.2, INK_PURE));
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let btn = if self.snap.low_battery_test_active {
+                                                            "Stop test"
+                                                        } else {
+                                                            "Dismiss"
+                                                        };
+                                                        if outline_button(ui, btn, vec2(80.0, 26.0))
+                                                            .clicked()
+                                                        {
+                                                            self.send(
+                                                                UiCommand::DismissLowBatteryAlert,
+                                                            );
+                                                        }
+                                                        ui.add_space(12.0);
+                                                    },
+                                                );
+                                            });
                                         });
-                                    });
-                                ui.add_space(14.0);
-                            }
+                                    ui.add_space(14.0);
+                                }
 
-                            match self.tab {
-                                Tab::Light => self.ui_light(ui),
-                                Tab::Performance => self.ui_performance(ui),
-                                Tab::Buttons => self.ui_buttons(ui),
-                                Tab::System => self.ui_system(ui),
+                                match self.tab {
+                                    Tab::Light => self.ui_light(ui),
+                                    Tab::Performance => self.ui_performance(ui),
+                                    Tab::Buttons => self.ui_buttons(ui),
+                                    Tab::System => self.ui_system(ui),
+                                }
+                                }
                             }
                         },
                     );
@@ -6107,29 +8536,43 @@ impl eframe::App for FirmXApp {
         });
 
         self.ui_state_transition(ctx);
+        self.ui_robx_overlays(ctx);
         self.ui_about_modal(ctx);
+        self.ui_hotkeys_modal(ctx);
         self.ui_floating_toast(ctx);
         self.last_frame_at = Instant::now();
 
         // Keep smooth animations alive only while visible (zero CPU when hidden/minimized)
+        let hs_low_bat = self.hs_snap.connected
+            && self.hs_snap.link_mode == HeadsetLinkMode::Bluetooth
+            && self.hs_snap.battery_pct.is_some_and(|p| p <= 20);
         let low_bat = self.snap.low_battery_alert_active
-            || (self
-                .snap
-                .battery_pct
-                .is_some_and(|p| p <= self.snap.low_battery_threshold.max(20))
+            || hs_low_bat
+            || (self.snap.low_battery_threshold > 0
+                && self
+                    .snap
+                    .battery_pct
+                    .is_some_and(|p| p <= self.snap.low_battery_threshold)
                 && !self.snap.charging);
         if is_own_window_visible() {
             let blinking = self.snap.receiver_connected
                 && self.snap.mouse_online
                 && self.draft.dpi_led_mode == DpiLedMode::Flicker;
+            let robx_rail_anim = (self.hs_snap.eq_apo.ready_for_render()
+                && self.hs_draft.master_enabled
+                && !self.hs_snap.render_muted)
+                || !self.hs_snap.eq_apo.ready_for_render();
+            let hud_anim_active = robx_rail_anim
+                || (self.active_device == ActiveDevice::Headset && self.hs_snap.connected);
             if self.snap.charging
                 || low_bat
                 || blinking
                 || self.state_transition.is_some()
                 || self.toast.is_some()
+                || audio_meters_moving
             {
                 ctx.request_repaint_after(Duration::from_millis(16));
-            } else if self.snap.receiver_connected && self.snap.mouse_online {
+            } else if hud_anim_active || (self.snap.receiver_connected && self.snap.mouse_online) {
                 ctx.request_repaint_after(Duration::from_millis(28));
             }
         }
@@ -6137,6 +8580,7 @@ impl eframe::App for FirmXApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.send(UiCommand::Shutdown);
+        self.send_hs(HeadsetCommand::Shutdown);
         if let Some(t) = &self.tray {
             t.destroy();
         }
@@ -6193,31 +8637,31 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(defs);
 }
 
-fn font_reg(size: f32) -> FontId {
+pub(crate) fn font_reg(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
-fn font_med(size: f32) -> FontId {
+pub(crate) fn font_med(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FAM_MEDIUM.into()))
 }
 
-fn font_semi(size: f32) -> FontId {
+pub(crate) fn font_semi(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FAM_SEMIBOLD.into()))
 }
 
-fn txt_reg(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+pub(crate) fn txt_reg(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s).font(font_reg(size)).color(color)
 }
 
-fn txt_med(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+pub(crate) fn txt_med(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s).font(font_med(size)).color(color)
 }
 
-fn txt_semi(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+pub(crate) fn txt_semi(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s).font(font_semi(size)).color(color)
 }
 
-fn apply_monochrome_theme(ctx: &egui::Context) {
+pub(crate) fn apply_monochrome_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = BG_CARD;
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUB);
@@ -6263,7 +8707,7 @@ fn compute_responsive_zoom(raw_w: f32, raw_h: f32, cur_zoom: f32) -> f32 {
     if raw_w < 100.0 || raw_h < 100.0 {
         return cur_zoom;
     }
-    const BASE_W: f32 = 1130.0;
+    const BASE_W: f32 = 1194.0;
     const BASE_H: f32 = 768.0;
     let raw_target = (raw_w / BASE_W).min(raw_h / BASE_H).clamp(1.0, 1.44);
     if raw_target <= 1.015 {
@@ -6284,7 +8728,7 @@ fn centered_studio_width(avail_w: f32) -> (f32, f32) {
     (content_w, side_pad)
 }
 
-fn panel_card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) -> Rect {
+pub(crate) fn panel_card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) -> Rect {
     Frame::NONE
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_HAIR))
@@ -6298,7 +8742,7 @@ fn panel_card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) -> Rect {
         .rect
 }
 
-fn panel_card_equal(
+pub(crate) fn panel_card_equal(
     ui: &mut Ui,
     min_inner_h: f32,
     body: impl FnOnce(&mut Ui),
@@ -6321,12 +8765,12 @@ fn panel_card_equal(
     (resp.response.rect, natural_h)
 }
 
-fn status_badge_pill(ui: &mut Ui, text: &str, good: bool) {
+pub(crate) fn status_badge_pill(ui: &mut Ui, text: &str, good: bool) {
     let (bg, fg, border) = if good {
         (
-            Color32::from_rgb(17, 23, 20),
-            Color32::from_rgb(134, 239, 172),
-            Color32::from_rgb(38, 56, 46),
+            Color32::from_rgb(24, 25, 32),
+            INK_PURE,
+            Color32::from_rgb(68, 72, 86),
         )
     } else {
         (
@@ -6345,7 +8789,7 @@ fn status_badge_pill(ui: &mut Ui, text: &str, good: bool) {
         });
 }
 
-fn status_badge_neutral(ui: &mut Ui, text: &str) {
+pub(crate) fn status_badge_neutral(ui: &mut Ui, text: &str) {
     Frame::NONE
         .fill(BG_TRACK)
         .stroke(Stroke::new(1.0_f32, BORDER_SUB))
@@ -6410,7 +8854,7 @@ fn friendly_color_name(rgb: [u8; 3]) -> &'static str {
     }
 }
 
-fn inset_system_card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+pub(crate) fn inset_system_card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(BG_STAGE)
         .stroke(Stroke::new(1.0_f32, BORDER_HAIR))
@@ -6420,6 +8864,46 @@ fn inset_system_card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
             ui.set_width(ui.available_width());
             body(ui);
         });
+}
+
+pub(crate) fn inset_system_card_equal(
+    ui: &mut Ui,
+    min_inner_h: f32,
+    body: impl FnOnce(&mut Ui),
+) -> f32 {
+    let mut natural_h = 0.0_f32;
+    let body_key = ui.id().with(("inset_eq_body_h", ui.next_auto_id()));
+    let prev_body_h: f32 = ui
+        .ctx()
+        .data(|d| d.get_temp(body_key))
+        .unwrap_or(0.0);
+    let top_pad = if min_inner_h > 0.0 && prev_body_h > 0.0 {
+        ((min_inner_h - prev_body_h) * 0.5).max(0.0)
+    } else {
+        0.0
+    };
+    Frame::NONE
+        .fill(BG_STAGE)
+        .stroke(Stroke::new(1.0_f32, BORDER_HAIR))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if min_inner_h > 0.0 {
+                ui.set_min_height(min_inner_h);
+            }
+            if top_pad > 0.5 {
+                ui.add_space(top_pad);
+            }
+            let start_y = ui.cursor().top();
+            body(ui);
+            natural_h = (ui.cursor().top() - start_y - ui.spacing().item_spacing.y).max(0.0);
+        });
+    if (natural_h - prev_body_h).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(body_key, natural_h));
+        ui.ctx().request_repaint();
+    }
+    natural_h
 }
 
 /// Renders an inset System card with an exact fixed inner height and measured
@@ -6474,7 +8958,7 @@ fn inset_system_card_centered(
         });
 }
 
-fn system_tile_row(
+pub(crate) fn system_tile_row(
     ui: &mut Ui,
     right_reserve_w: f32,
     left: impl FnOnce(&mut Ui),
@@ -6557,7 +9041,19 @@ fn hairline(ui: &mut Ui) {
     ui.painter().line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0_f32, BORDER_HAIR));
 }
 
-fn primary_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
+/// Computes the exact vertical offset from galley top to optical cap-height center
+/// (using `'H'` glyph bounds so buttons with/without descenders share one razor-level midline).
+pub(crate) fn optical_text_offset_y(painter: &egui::Painter, font: &FontId) -> f32 {
+    let g = painter.layout_no_wrap("H".to_string(), font.clone(), INK_PURE);
+    let vb = g.mesh_bounds;
+    if vb.is_finite() && vb.height() > 0.5 {
+        (vb.min.y + vb.max.y) * 0.5
+    } else {
+        g.size().y * 0.5
+    }
+}
+
+pub(crate) fn primary_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     let fill = if !enabled {
@@ -6570,12 +9066,16 @@ fn primary_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
         INK_PURE
     };
     let ink = if enabled { INK_ON_LIGHT } else { INK_DIM };
-    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font_med(12.2), ink);
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(7), fill);
+    let font = font_med(12.2);
+    let g = p.layout_no_wrap(label.to_string(), font.clone(), ink);
+    let off_y = optical_text_offset_y(p, &font);
+    p.galley(pos2((rect.center().x - g.size().x * 0.5).round(), rect.center().y - off_y), g, ink);
     resp
 }
 
-fn outline_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
+pub(crate) fn outline_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     let fill = if enabled && resp.hovered() { BG_HOVER } else { BG_TRACK };
@@ -6590,7 +9090,10 @@ fn outline_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(7), fill);
     p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
-    p.text(rect.center(), egui::Align2::CENTER_CENTER, label, font_med(12.0), ink);
+    let font = font_med(12.0);
+    let g = p.layout_no_wrap(label.to_string(), font.clone(), ink);
+    let off_y = optical_text_offset_y(p, &font);
+    p.galley(pos2((rect.center().x - g.size().x * 0.5).round(), rect.center().y - off_y), g, ink);
     resp
 }
 
@@ -6638,7 +9141,7 @@ fn footer_action_button(
     resp
 }
 
-fn chip_button(ui: &mut Ui, label: &str, active: bool, size: Vec2) -> Response {
+pub(crate) fn chip_button(ui: &mut Ui, label: &str, active: bool, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
     let (fill, stroke, ink) = if active {
@@ -6677,7 +9180,7 @@ fn apply_cancel_bar(ui: &mut Ui, active: bool) -> Option<ConfirmAction> {
     out
 }
 
-fn slider_released(resp: &Response) -> bool {
+pub(crate) fn slider_released(resp: &Response) -> bool {
     resp.drag_stopped() || (resp.clicked() && !resp.dragged())
 }
 
@@ -6758,11 +9261,11 @@ fn segmented_bar_opt<T: Copy + PartialEq>(
     picked
 }
 
-fn pill_toggle(ui: &mut Ui, on: &mut bool) -> Response {
+pub(crate) fn pill_toggle(ui: &mut Ui, on: &mut bool) -> Response {
     pill_toggle_sized(ui, on, vec2(40.0, 22.0))
 }
 
-fn pill_toggle_sm(ui: &mut Ui, on: &mut bool) -> Response {
+pub(crate) fn pill_toggle_sm(ui: &mut Ui, on: &mut bool) -> Response {
     pill_toggle_sized(ui, on, vec2(32.0, 18.0))
 }
 
@@ -7338,7 +9841,7 @@ fn draw_polling_sparkline(ui: &mut Ui, history: &VecDeque<u32>, target_hz: u32, 
     }
 }
 
-fn mono_slider_u8(ui: &mut Ui, val: &mut u8, min: u8, max: u8) -> Response {
+pub(crate) fn mono_slider_u8(ui: &mut Ui, val: &mut u8, min: u8, max: u8) -> Response {
     let mut f = (*val).clamp(min, max) as f32;
     let mut resp = mono_slider_raw(ui, &mut f, min as f32, max as f32);
     let next = f.round().clamp(min as f32, max as f32) as u8;
@@ -7360,7 +9863,7 @@ fn mono_slider_dpi(ui: &mut Ui, val: &mut u16) -> Response {
     resp
 }
 
-fn mono_slider_raw(ui: &mut Ui, val: &mut f32, min: f32, max: f32) -> Response {
+pub(crate) fn mono_slider_raw(ui: &mut Ui, val: &mut f32, min: f32, max: f32) -> Response {
     let w = ui.available_width();
     let (rect, mut resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click_and_drag());
     let pad = 7.0;
@@ -7499,6 +10002,978 @@ fn draw_icon_mouse(p: &egui::Painter, c: Pos2, col: Color32) {
     );
 }
 
+fn draw_icon_headset(p: &egui::Painter, c: Pos2, col: Color32) {
+    let pts: Vec<Pos2> = (0..=14)
+        .map(|i| {
+            let t = i as f32 / 14.0;
+            let a = std::f32::consts::PI * (1.0 + t);
+            pos2(c.x + a.cos() * 5.6, c.y + a.sin() * 5.2 + 0.5)
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, Stroke::new(1.35_f32, col)));
+    p.rect_filled(Rect::from_center_size(pos2(c.x - 5.2, c.y + 2.5), vec2(2.8, 5.6)), CornerRadius::same(1), col);
+    p.rect_filled(Rect::from_center_size(pos2(c.x + 5.2, c.y + 2.5), vec2(2.8, 5.6)), CornerRadius::same(1), col);
+}
+
+fn draw_icon_robx(p: &egui::Painter, c: Pos2, col: Color32) {
+    // Compact static RobX Monolith Blade emblem (matches Option B sidebar & Option A tray icon)
+    let base_y = c.y + 4.4;
+    let bars = [(-4.1_f32, 2.3_f32, 5.2_f32), (0.0, 2.6, 8.8), (4.1, 2.3, 6.0)];
+    for (i, (dx, bw, bh)) in bars.into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(c.x + dx - bw * 0.5, base_y - bh), vec2(bw, bh));
+        let bar_col = if i == 1 { col } else { col.gamma_multiply(0.86) };
+        p.rect_filled(r, CornerRadius::same((bw * 0.5).round().max(1.0) as u8), bar_col);
+    }
+    p.line_segment(
+        [pos2(c.x - 5.6, base_y + 1.2), pos2(c.x + 5.6, base_y + 1.2)],
+        Stroke::new(0.9_f32, col.gamma_multiply(0.28)),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_icon_robx_animated(
+    p: &egui::Painter,
+    c: Pos2,
+    col: Color32,
+    t_anim: f32,
+    peak: f32,
+    live: bool,
+    muted: bool,
+    setup_needed: bool,
+    selected: bool,
+) {
+    // Option B: Monolith Blade (matches Option A Spectrum Monolith system tray icon 1:1)
+    let s = 0.96_f32;
+    let pk = if live { peak.clamp(0.0, 1.0).powf(0.78) } else { 0.0 };
+    let active_beat = live && pk > 0.025;
+    let base_y = c.y + 7.2 * s;
+    let xs = [-6.0_f32 * s, 0.0, 6.0 * s];
+    let ws = [3.5_f32 * s, 4.0 * s, 3.5 * s];
+
+    let hs = if live {
+        if active_beat {
+            let p1 = 0.5 + 0.5 * (t_anim * 4.2 + 0.1).sin();
+            let p2 = 0.5 + 0.5 * (t_anim * 5.0 + 1.8).sin();
+            let p3 = 0.5 + 0.5 * (t_anim * 3.7 + 3.4).sin();
+            [
+                (6.8 + (3.6 + 3.0 * pk) * p1) * s,
+                (10.4 + (4.0 + 3.6 * pk) * p2) * s,
+                (6.2 + (3.4 + 2.8 * pk) * p3) * s,
+            ]
+        } else {
+            let b = 0.5 + 0.5 * (t_anim * 1.9).sin();
+            [
+                (6.6 + 1.1 * b) * s,
+                (10.8 + 1.5 * b) * s,
+                (7.4 + 1.0 * (1.0 - b)) * s,
+            ]
+        }
+    } else if setup_needed {
+        let b = 0.5 + 0.5 * (t_anim * 2.6).sin();
+        [
+            (6.3 + 2.4 * b) * s,
+            (10.1 + 3.0 * b) * s,
+            (6.3 + 2.4 * (1.0 - b)) * s,
+        ]
+    } else if muted {
+        [6.0 * s, 9.2 * s, 5.2 * s]
+    } else {
+        [5.2 * s, 7.4 * s, 5.2 * s]
+    };
+
+    let outer_col = if muted {
+        col.gamma_multiply(0.45)
+    } else if setup_needed {
+        Color32::from_rgb(252, 211, 77).gamma_multiply(0.88)
+    } else if live {
+        // Pure monochrome silver-white outer blades so the bright white center blade stands out
+        lerp_color(col, INK_HIGH, if selected { 0.85 } else { 0.65 }).gamma_multiply(0.76)
+    } else {
+        col.gamma_multiply(0.46)
+    };
+    let center_col = if muted {
+        ALERT_RED.gamma_multiply(0.92)
+    } else if setup_needed {
+        Color32::from_rgb(252, 211, 77)
+    } else if live {
+        INK_PURE
+    } else {
+        INK_DIM
+    };
+
+    for i in 0..3 {
+        let bw = ws[i];
+        let bh = hs[i];
+        let bar_r = Rect::from_min_size(pos2(c.x + xs[i] - bw * 0.5, base_y - bh), vec2(bw, bh));
+        let rad = (bw * 0.5).round().clamp(1.0, 4.0) as u8;
+        p.rect_filled(
+            bar_r,
+            CornerRadius::same(rad),
+            if i == 1 { center_col } else { outer_col },
+        );
+    }
+
+    // Crisp floor reflection line anchoring all three blades
+    let floor_a = if live { 0.26 } else { 0.14 };
+    p.line_segment(
+        [pos2(c.x - 8.4 * s, base_y + 1.6 * s), pos2(c.x + 8.4 * s, base_y + 1.6 * s)],
+        Stroke::new(1.0_f32, if live { INK_PURE.gamma_multiply(floor_a) } else { col.gamma_multiply(floor_a) }),
+    );
+
+    if muted {
+        p.line_segment(
+            [pos2(c.x - 6.8 * s, c.y + 6.0 * s), pos2(c.x + 6.8 * s, c.y - 6.0 * s)],
+            Stroke::new(1.75_f32, ALERT_RED),
+        );
+    }
+}
+
+fn draw_icon_mixer(p: &egui::Painter, c: Pos2, col: Color32) {
+    for (dy, kx) in [(-4.2_f32, 2.2_f32), (0.0, -2.4), (4.2, 1.4)] {
+        p.line_segment(
+            [pos2(c.x - 5.5, c.y + dy), pos2(c.x + 5.5, c.y + dy)],
+            Stroke::new(1.2_f32, col.gamma_multiply(0.75)),
+        );
+        p.circle_filled(pos2(c.x + kx, c.y + dy), 1.7, col);
+    }
+}
+
+fn draw_icon_eq(p: &egui::Painter, c: Pos2, col: Color32) {
+    for (dx, h) in [(-4.2_f32, 3.6_f32), (0.0, 5.8), (4.2, 4.4)] {
+        p.line_segment(
+            [pos2(c.x + dx, c.y - h), pos2(c.x + dx, c.y + h)],
+            Stroke::new(1.45_f32, col),
+        );
+    }
+}
+
+fn draw_icon_surround(p: &egui::Painter, c: Pos2, col: Color32) {
+    p.circle_filled(c, 1.5, col);
+    for r in [4.0_f32, 6.6] {
+        for (a0, a1) in [(-0.75_f32, 0.75_f32), (2.39, 3.89)] {
+            let pts: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = a0 + (a1 - a0) * (i as f32 / 8.0);
+                    pos2(c.x + a.cos() * r, c.y + a.sin() * r)
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, Stroke::new(1.25_f32, col)));
+        }
+    }
+}
+
+fn draw_icon_mic(p: &egui::Painter, c: Pos2, col: Color32) {
+    let body = Rect::from_center_size(pos2(c.x, c.y - 2.0), vec2(4.8, 7.6));
+    p.rect_stroke(body, CornerRadius::same(3), Stroke::new(1.3_f32, col), StrokeKind::Inside);
+    let arc: Vec<Pos2> = (0..=10)
+        .map(|i| {
+            let a = std::f32::consts::PI * (i as f32 / 10.0);
+            pos2(c.x + a.cos() * 4.5, c.y - 0.5 + a.sin() * 4.2)
+        })
+        .collect();
+    p.add(egui::Shape::line(arc, Stroke::new(1.25_f32, col)));
+    p.line_segment([pos2(c.x, c.y + 3.8), pos2(c.x, c.y + 6.0)], Stroke::new(1.3_f32, col));
+}
+
+fn draw_icon_engine(p: &egui::Painter, c: Pos2, col: Color32) {
+    // Crisp DSP chip / audio engine icon
+    let core = Rect::from_center_size(c, vec2(8.4, 8.4));
+    p.rect_stroke(core, CornerRadius::same(2), Stroke::new(1.3_f32, col), StrokeKind::Inside);
+    p.circle_filled(c, 1.5, col);
+    for d in [-2.2_f32, 2.2] {
+        p.line_segment([pos2(c.x + d, core.top() - 2.4), pos2(c.x + d, core.top())], Stroke::new(1.2_f32, col));
+        p.line_segment([pos2(c.x + d, core.bottom()), pos2(c.x + d, core.bottom() + 2.4)], Stroke::new(1.2_f32, col));
+        p.line_segment([pos2(core.left() - 2.4, c.y + d), pos2(core.left(), c.y + d)], Stroke::new(1.2_f32, col));
+        p.line_segment([pos2(core.right(), c.y + d), pos2(core.right() + 2.4, c.y + d)], Stroke::new(1.2_f32, col));
+    }
+}
+
+pub(crate) fn draw_icon_usbc(p: &egui::Painter, c: Pos2, col: Color32) {
+    let plug = Rect::from_center_size(c, vec2(11.0, 5.6));
+    p.rect_stroke(plug, CornerRadius::same(3), Stroke::new(1.3_f32, col), StrokeKind::Inside);
+    p.line_segment([pos2(c.x - 2.8, c.y), pos2(c.x + 2.8, c.y)], Stroke::new(1.3_f32, col));
+}
+
+pub(crate) fn draw_icon_wireless(p: &egui::Painter, c: Pos2, col: Color32, wave_phase: f32) {
+    p.circle_filled(pos2(c.x, c.y + 3.2), 1.5, col);
+    for (i, r) in [4.2_f32, 7.2].iter().enumerate() {
+        let pulse = (0.55 + 0.45 * ((wave_phase - i as f32 * 0.28) * std::f32::consts::TAU).sin()).clamp(0.35, 1.0);
+        let pts: Vec<Pos2> = (0..=10)
+            .map(|k| {
+                let a = -std::f32::consts::FRAC_PI_2 - 0.72 + 1.44 * (k as f32 / 10.0);
+                pos2(c.x + a.cos() * r, c.y + 3.2 + a.sin() * r)
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, Stroke::new(1.3_f32, col.gamma_multiply(pulse))));
+    }
+}
+
+pub(crate) fn draw_icon_bluetooth(p: &egui::Painter, c: Pos2, col: Color32) {
+    let s = 5.4_f32;
+    let pts = vec![
+        pos2(c.x - s * 0.55, c.y - s * 0.45),
+        pos2(c.x + s * 0.55, c.y + s * 0.45),
+        pos2(c.x, c.y + s),
+        pos2(c.x, c.y - s),
+        pos2(c.x + s * 0.55, c.y - s * 0.45),
+        pos2(c.x - s * 0.55, c.y + s * 0.45),
+    ];
+    p.add(egui::Shape::line(pts, Stroke::new(1.3_f32, col)));
+}
+
+/// Option B1 / Pack A (Living Acoustic Geometry): smooth monochrome vector icons
+/// matching each active Rob3D spatial mode.
+fn draw_hud_rob3d_icon(
+    p: &egui::Painter,
+    c: Pos2,
+    mode: crate::audio_dsp::SurroundMode,
+    engine_on: bool,
+    t: f32,
+) {
+    let s = 20.0_f32 / 24.0_f32;
+    let pt = |x: f32, y: f32| pos2(c.x + x * s, c.y + y * s);
+    let ink = |a: f32| {
+        let base = if engine_on { INK_PURE } else { INK_DIM };
+        base.gamma_multiply(a.clamp(0.0, 1.0))
+    };
+    let arc_pts = |ox: f32, oy: f32, r: f32, a0: f32, a1: f32, segs: usize| -> Vec<Pos2> {
+        (0..=segs)
+            .map(|i| {
+                let a = a0 + (a1 - a0) * (i as f32 / segs as f32);
+                pt(ox + a.cos() * r, oy + a.sin() * r)
+            })
+            .collect()
+    };
+
+    match mode {
+        crate::audio_dsp::SurroundMode::Off => {
+            // Stereo: converging twin L/R waves pulsing inward toward center axis
+            p.circle_filled(pt(-8.2, 0.0), 1.65, ink(1.0));
+            p.circle_filled(pt(8.2, 0.0), 1.65, ink(1.0));
+            if engine_on {
+                for i in 0..2 {
+                    let ph = (t * 0.72 + i as f32 * 0.5).fract();
+                    let r = 2.6 + ph * 4.8;
+                    let a = (ph * std::f32::consts::PI).sin().clamp(0.0, 1.0) * 0.92;
+                    p.add(egui::Shape::line(arc_pts(-8.2, 0.0, r, -0.78, 0.78, 10), Stroke::new(1.4_f32, ink(a))));
+                    p.add(egui::Shape::line(
+                        arc_pts(8.2, 0.0, r, std::f32::consts::PI - 0.78, std::f32::consts::PI + 0.78, 10),
+                        Stroke::new(1.4_f32, ink(a)),
+                    ));
+                }
+                let mid_a = 0.25 + 0.35 * (0.5 + 0.5 * (t * 4.0).sin());
+                p.line_segment([pt(0.0, -3.5), pt(0.0, 3.5)], Stroke::new(1.25_f32, ink(mid_a)));
+            } else {
+                p.add(egui::Shape::line(arc_pts(-8.2, 0.0, 4.6, -0.75, 0.75, 10), Stroke::new(1.25_f32, ink(0.5))));
+                p.add(egui::Shape::line(
+                    arc_pts(8.2, 0.0, 4.6, std::f32::consts::PI - 0.75, std::f32::consts::PI + 0.75, 10),
+                    Stroke::new(1.25_f32, ink(0.5)),
+                ));
+            }
+        }
+        crate::audio_dsp::SurroundMode::Tactical71 => {
+            // Tactical 7.1: compass crosshair + rotating radar beam & wedge
+            p.circle_stroke(c, 7.6 * s, Stroke::new(1.15_f32, ink(0.30)));
+            for k in 0..4 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_2;
+                p.line_segment(
+                    [pt(a.cos() * 6.0, a.sin() * 6.0), pt(a.cos() * 9.8, a.sin() * 9.8)],
+                    Stroke::new(1.3_f32, ink(0.88)),
+                );
+            }
+            if engine_on {
+                let ang = t * 2.15 - std::f32::consts::FRAC_PI_2;
+                let mut fan = egui::Mesh::default();
+                let ci = fan.vertices.len() as u32;
+                fan.colored_vertex(c, ink(0.22));
+                let segs = 12usize;
+                for i in 0..=segs {
+                    let frac = i as f32 / segs as f32;
+                    let a = ang - 0.85 * (1.0 - frac);
+                    fan.colored_vertex(pt(a.cos() * 7.4, a.sin() * 7.4), ink(0.02 + frac * 0.16));
+                }
+                for i in 0..segs {
+                    fan.add_triangle(ci, ci + 1 + i as u32, ci + 2 + i as u32);
+                }
+                p.add(egui::Shape::mesh(fan));
+                p.line_segment([c, pt(ang.cos() * 7.2, ang.sin() * 7.2)], Stroke::new(1.4_f32, ink(1.0)));
+            }
+            p.circle_filled(c, 1.55, ink(1.0));
+        }
+        crate::audio_dsp::SurroundMode::StudioNearfield => {
+            // Nearfield: equilateral monitor triangle + expanding sweet-spot ripple
+            let tri = [pt(-7.2, -5.6), pt(7.2, -5.6), pt(0.0, 7.4)];
+            p.add(egui::Shape::closed_line(tri.to_vec(), Stroke::new(1.2_f32, ink(0.45))));
+            if engine_on {
+                let ph = (t * 0.78).fract();
+                let r = (1.4 + ph * 4.8) * s;
+                let a = (ph * std::f32::consts::PI).sin().clamp(0.0, 1.0) * 0.75;
+                p.circle_stroke(pt(0.0, -1.2), r, Stroke::new(1.1_f32, ink(a)));
+            }
+            let pulse = if engine_on { 0.5 + 0.5 * (t * 3.2).sin() } else { 0.0 };
+            p.circle_filled(tri[0], 1.6, ink(0.75 + 0.25 * pulse));
+            p.circle_filled(tri[1], 1.6, ink(0.75 + 0.25 * pulse));
+            p.circle_filled(tri[2], 1.8, ink(1.0));
+        }
+        crate::audio_dsp::SurroundMode::Cinema71 => {
+            // Cinema 7.1: curved wide screen arc + radiating theater soundfield wave
+            let screen: Vec<Pos2> = (0..=14)
+                .map(|i| {
+                    let u = i as f32 / 14.0;
+                    let inv = 1.0 - u;
+                    let x = inv * inv * -9.0 + u * u * 9.0;
+                    let y = inv * inv * -4.6 + 2.0 * inv * u * -9.6 + u * u * -4.6;
+                    pt(x, y)
+                })
+                .collect();
+            p.add(egui::Shape::line(screen, Stroke::new(1.65_f32, ink(1.0))));
+            if engine_on {
+                for i in 0..2 {
+                    let ph = (t * 0.65 + i as f32 * 0.5).fract();
+                    let rr = 3.5 + ph * 6.5;
+                    let a = (ph * std::f32::consts::PI).sin().clamp(0.0, 1.0) * 0.85;
+                    p.add(egui::Shape::line(
+                        arc_pts(0.0, -2.6, rr, 0.30, std::f32::consts::PI - 0.30, 14),
+                        Stroke::new(1.2_f32, ink(a)),
+                    ));
+                }
+            } else {
+                p.add(egui::Shape::line(
+                    arc_pts(0.0, -2.6, 6.2, 0.30, std::f32::consts::PI - 0.30, 14),
+                    Stroke::new(1.15_f32, ink(0.45)),
+                ));
+            }
+            p.circle_filled(pt(0.0, 6.4), 1.65, ink(1.0));
+        }
+    }
+}
+
+/// Crisp miniature 10-band EQ curve sparkline for the right side of Option B1.
+fn draw_hud_eq_sparkline(p: &egui::Painter, r: Rect, gains_db: &[f32; 10], active: bool) {
+    let mid_y = r.center().y;
+    p.line_segment(
+        [pos2(r.left(), mid_y), pos2(r.right(), mid_y)],
+        Stroke::new(0.85_f32, Color32::from_white_alpha(28)),
+    );
+    let step = r.width() / 9.0;
+    let pts: Vec<Pos2> = gains_db
+        .iter()
+        .enumerate()
+        .map(|(i, &g)| {
+            let x = r.left() + i as f32 * step;
+            let norm = (g / 10.0).clamp(-1.0, 1.0);
+            let y = (mid_y - norm * (r.height() * 0.42)).clamp(r.top() + 1.0, r.bottom() - 1.0);
+            pos2(x, y)
+        })
+        .collect();
+    if active {
+        p.add(egui::Shape::line(pts, Stroke::new(1.55_f32, INK_PURE)));
+    } else {
+        for seg in pts.windows(2) {
+            if let [a, b] = seg {
+                let mid = pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                p.line_segment([*a, mid], Stroke::new(1.25_f32, INK_DIM.gamma_multiply(0.75)));
+            }
+        }
+    }
+}
+
+/// Option E: Packet Tick Train - 7 crisp rounded vertical monochrome ticks pulsing cleanly
+/// left-to-right at polling speed (razor-sharp at native 24x20 HUD scale, zero clutter).
+fn draw_hud_polling_gauge(
+    p: &egui::Painter,
+    c: Pos2,
+    poll_hz: Option<u16>,
+    online: bool,
+    t: f32,
+) {
+    let (frac, speed) = match poll_hz.unwrap_or(0) {
+        4000.. => (1.00_f32, 2.10_f32),
+        2000.. => (0.80, 1.50),
+        1000.. => (0.60, 1.08),
+        500.. => (0.42, 0.78),
+        1.. => (0.24, 0.54),
+        0 => (0.0, 0.0),
+    };
+
+    let count = 7usize;
+    let gap = 3.5_f32;
+    let bw = 2.0_f32;
+    let start_x = c.x - ((count - 1) as f32 * gap) * 0.5;
+    let rad = CornerRadius::same(1);
+
+    for i in 0..count {
+        let bx = start_x + i as f32 * gap;
+        if online && frac > 0.0 {
+            let wave = (0.5 + 0.5 * (t * speed * 3.8 - i as f32 * 0.78).sin()).powf(2.2);
+            let bh = 3.6 + (8.4 * frac + 2.4) * wave;
+            let bar = Rect::from_center_size(pos2(bx, c.y), vec2(bw, bh));
+            let alpha = (0.24 + 0.76 * wave).clamp(0.0, 1.0);
+            p.rect_filled(bar, rad, INK_PURE.gamma_multiply(alpha));
+        } else {
+            let bar = Rect::from_center_size(pos2(bx, c.y), vec2(bw, 3.4));
+            p.rect_filled(bar, rad, INK_DIM.gamma_multiply(0.45));
+        }
+    }
+}
+
+/// Music-reactive acoustic speaker cone driven directly by live RMS bass, mids, and treble
+/// with crisp, unmistakable excursion even at 50% volume (zero synthetic wobble or strobing).
+fn draw_hud_output_icon(
+    p: &egui::Painter,
+    c: Pos2,
+    peak: f32,
+    spectrum: &[f32; 10],
+    vol_pct: u8,
+    inactive: bool,
+    muted: bool,
+) {
+    let active = !muted && !inactive && vol_pct > 0;
+    let lvl = if active { peak.clamp(0.0, 1.0) } else { 0.0 };
+    let vol_frac = vol_pct.min(100) as f32 / 100.0;
+    // Strong perceptual loudness curve: 50% hits ~81% visual excursion, 100% hits full punch
+    let vol_gain = 0.62 + 0.38 * vol_frac;
+
+    let has_spec = active && lvl > 0.002 && spectrum.iter().any(|&v| v > 0.01);
+    let (bass_raw, mid_raw, treble_raw) = if has_spec {
+        // Exact EQ centers: [0..2]=32-127 Hz, [3..6]=254-2016 Hz, [7..9]=4-16 kHz
+        let b = (spectrum[0] * 0.42 + spectrum[1] * 0.40 + spectrum[2] * 0.18).clamp(0.0, 1.0);
+        let m = ((spectrum[3] + spectrum[4] + spectrum[5] + spectrum[6]) * 0.25).clamp(0.0, 1.0);
+        let tr = (spectrum[7] * 0.42 + spectrum[8] * 0.36 + spectrum[9] * 0.22).clamp(0.0, 1.0);
+        (b, m, tr)
+    } else if lvl > 0.008 {
+        let e = (lvl * 1.45).clamp(0.0, 1.0).powf(0.62);
+        (e, e * 0.82, e * 0.64)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    // Expressive soft-knee boost so real streaming music fills the waveform cleanly
+    let shape_band = |raw: f32, boost: f32, gamma: f32| -> f32 {
+        let boosted = (raw * boost).clamp(0.0, 1.0);
+        (boosted.powf(gamma) * vol_gain).clamp(0.0, 1.0)
+    };
+    let bass = shape_band(bass_raw, 1.38, 0.80);
+    let mid = shape_band(mid_raw, 1.42, 0.82);
+    let treble = shape_band(treble_raw, 1.62, 0.78);
+    let energy = (bass * 0.50 + mid * 0.30 + treble * 0.20).clamp(0.0, 1.0);
+
+    let spk_x = c.x - 4.0;
+    let spk_col = if muted {
+        ALERT_RED
+    } else if inactive || vol_pct == 0 {
+        INK_DIM
+    } else if energy > 0.04 {
+        INK_PURE
+    } else {
+        INK_HIGH
+    };
+
+    // Speaker diaphragm punches outward distinctly with every kick & bassline (no circle backdrop)
+    let cone_kick = bass * 2.35;
+    let cone_stretch = bass * 1.30;
+    let cone = [
+        pos2(spk_x - 5.2, c.y - 2.3),
+        pos2(spk_x - 2.4, c.y - 2.3),
+        pos2(spk_x + 0.9 + cone_kick, c.y - 5.1 - cone_stretch),
+        pos2(spk_x + 0.9 + cone_kick, c.y + 5.1 + cone_stretch),
+        pos2(spk_x - 2.4, c.y + 2.3),
+        pos2(spk_x - 5.2, c.y + 2.3),
+    ];
+    p.add(egui::Shape::closed_line(cone.to_vec(), Stroke::new(1.3_f32 + bass * 0.55, spk_col)));
+
+    if muted {
+        let xc = pos2(spk_x + 6.4, c.y);
+        p.line_segment([pos2(xc.x - 2.6, xc.y - 2.6), pos2(xc.x + 2.6, xc.y + 2.6)], Stroke::new(1.45_f32, ALERT_RED));
+        p.line_segment([pos2(xc.x + 2.6, xc.y - 2.6), pos2(xc.x - 2.6, xc.y + 2.6)], Stroke::new(1.45_f32, ALERT_RED));
+        return;
+    }
+
+    // 3 volume-tier arcs mapped directly to Bass (inner), Mids (middle), and Treble (outer)
+    let vol_arcs = match vol_pct {
+        0 => 0usize,
+        1..=33 => 1,
+        34..=66 => 2,
+        _ => 3,
+    };
+    let origin = pos2(spk_x + 1.6, c.y);
+    let radii = [3.6_f32, 6.4, 9.2];
+    let band_vals = [bass, mid, treble];
+    let kick_scales = [1.85_f32, 1.65, 1.45];
+    for i in 0..3 {
+        let in_vol = !inactive && i < vol_arcs;
+        let bv = if in_vol { band_vals[i] } else { 0.0 };
+        let r = radii[i] + bv * kick_scales[i];
+        let col = if inactive || !in_vol {
+            INK_DIM.gamma_multiply(0.16)
+        } else if bv > 0.03 {
+            let base = if lvl > 0.88 && i == 2 && bv > 0.65 {
+                ALERT_RED
+            } else {
+                INK_PURE
+            };
+            base.gamma_multiply((0.26 + 0.74 * bv).clamp(0.0, 1.0))
+        } else {
+            INK_HIGH.gamma_multiply(0.38)
+        };
+        let span = 0.68_f32 + i as f32 * 0.05 + bv * 0.18;
+        let pts: Vec<Pos2> = (0..=10)
+            .map(|s| {
+                let a = -span + 2.0 * span * (s as f32 / 10.0);
+                pos2(origin.x + a.cos() * r, origin.y + a.sin() * r)
+            })
+            .collect();
+        let stroke_w = if in_vol {
+            1.1 + bv * 1.15
+        } else {
+            0.95
+        };
+        p.add(egui::Shape::line(pts, Stroke::new(stroke_w, col)));
+    }
+}
+
+fn draw_hud_mic_icon(
+    p: &egui::Painter,
+    c: Pos2,
+    peak: f32,
+    muted: bool,
+    enc_on: bool,
+    sidetone_on: bool,
+) {
+    let lvl = if muted { 0.0 } else { peak.clamp(0.0, 1.0) };
+    // Circle backdrop only appears when live sidetone monitoring is actively running
+    if sidetone_on && !muted {
+        p.circle_filled(c, 9.8, INK_PURE.gamma_multiply(0.11 + lvl * 0.08));
+    }
+    let ic_col = if muted {
+        ALERT_RED
+    } else if lvl > 0.02 || enc_on || sidetone_on {
+        INK_PURE
+    } else {
+        INK_HIGH
+    };
+    draw_icon_mic(p, c, ic_col);
+    if muted {
+        p.line_segment([pos2(c.x - 6.0, c.y + 5.5), pos2(c.x + 6.0, c.y - 5.5)], Stroke::new(1.5_f32, ALERT_RED));
+    }
+}
+
+fn draw_hud_link_icon(p: &egui::Painter, c: Pos2, mode: HeadsetLinkMode, t: f32) {
+    match mode {
+        HeadsetLinkMode::WiredUsb => {
+            let glow = 0.5 + 0.5 * (t * 2.8).sin();
+            p.circle_filled(c, 10.5, EMERALD.gamma_multiply(0.10 + 0.10 * glow));
+            draw_icon_bolt(p, c, lerp_color(EMERALD, INK_PURE, glow * 0.35));
+        }
+        HeadsetLinkMode::Wireless24G => {
+            draw_icon_wireless(p, c, EMERALD, t * 0.85);
+        }
+        HeadsetLinkMode::Bluetooth => {
+            let bt_blue = Color32::from_rgb(96, 165, 250);
+            let glow = 0.5 + 0.5 * (t * 2.2).sin();
+            p.circle_filled(c, 10.5, bt_blue.gamma_multiply(0.12 + 0.10 * glow));
+            draw_icon_bluetooth(p, c, lerp_color(bt_blue, INK_PURE, glow * 0.25));
+        }
+        HeadsetLinkMode::Disconnected => {
+            p.circle_stroke(c, 6.0, Stroke::new(1.2_f32, INK_DIM));
+            p.line_segment([pos2(c.x - 4.0, c.y + 4.0), pos2(c.x + 4.0, c.y - 4.0)], Stroke::new(1.2_f32, ALERT_RED.gamma_multiply(0.8)));
+        }
+    }
+}
+
+/// Simplifies verbose Windows Core Audio endpoint strings (e.g.
+/// `"Headphones (Studio Pro WHG03P)"`, `"Headphones (3- Studio Pro WHG03P)"`,
+/// `"Speakers (Realtek(R) Audio)"`) into clean, full hardware names without ugly truncation.
+pub(crate) fn friendly_output_device_name(raw: &str, mode_hint: Option<HeadsetLinkMode>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Windows Default".to_string();
+    }
+    fn strip_port_num(s: &str) -> &str {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > 0 && s[i..].starts_with("- ") {
+            s[i + 2..].trim()
+        } else {
+            s.trim()
+        }
+    }
+
+    let (prefix, inner_opt) = if let (Some(open), Some(close)) = (trimmed.find('('), trimmed.rfind(')')) {
+        if close > open {
+            (trimmed[..open].trim(), Some(strip_port_num(&trimmed[open + 1..close])))
+        } else {
+            (trimmed, None)
+        }
+    } else {
+        (trimmed, None)
+    };
+
+    let upper_all = trimmed.to_ascii_uppercase();
+    if upper_all.contains("WHG03") || upper_all.contains("STUDIO PRO") {
+        if upper_all.contains("HANDS-FREE") {
+            return "Studio Pro · Hands-Free".to_string();
+        }
+        return match mode_hint {
+            Some(HeadsetLinkMode::Bluetooth) => "Studio Pro WHG03P · Bluetooth".to_string(),
+            Some(HeadsetLinkMode::WiredUsb) => "Studio Pro WHG03P · USB-C".to_string(),
+            _ => "Studio Pro WHG03P".to_string(),
+        };
+    }
+
+    if let Some(inner) = inner_opt {
+        let p_low = prefix.to_ascii_lowercase();
+        let is_generic_prefix = matches!(
+            p_low.as_str(),
+            "speakers" | "headphones" | "headset" | "microphone" | "line" | "digital audio (s/pdif)"
+        ) || p_low.starts_with("digital audio");
+        if is_generic_prefix {
+            let mut clean = inner
+                .replace("(R) Audio", "")
+                .replace(" High Definition Audio Device", "")
+                .replace(" High Definition Audio", "")
+                .replace(" HD Audio", "")
+                .replace("(TM)", "")
+                .replace("(R)", "")
+                .trim()
+                .to_string();
+            let c_low = clean.to_ascii_lowercase();
+            if c_low.ends_with(" audio") && !c_low.contains("boom audio") {
+                clean = clean[..clean.len().saturating_sub(6)].trim().to_string();
+            }
+            let c_low = clean.to_ascii_lowercase();
+            let is_codec_brand = matches!(
+                c_low.as_str(),
+                "realtek" | "amd" | "nvidia" | "intel" | "conexant" | "via" | "idt" | "cirrus" | "usb" | "usb audio" | "high definition"
+            );
+            if clean.is_empty() {
+                return prefix.to_string();
+            }
+            if is_codec_brand {
+                if p_low.contains("s/pdif") {
+                    return format!("{clean} S/PDIF");
+                }
+                return format!("{clean} {prefix}");
+            }
+            return clean;
+        }
+        // Monitor / HDMI outputs like "VG27AQ (NVIDIA High Definition Audio)" -> "VG27AQ"
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+pub(crate) fn fit_text_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    max_w: f32,
+) -> String {
+    if painter
+        .layout_no_wrap(text.to_string(), font.clone(), INK_PURE)
+        .size()
+        .x
+        <= max_w
+    {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand = format!("{}...", chars[..mid].iter().collect::<String>().trim_end());
+        if painter
+            .layout_no_wrap(cand, font.clone(), INK_PURE)
+            .size()
+            .x
+            <= max_w
+        {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "...".to_string()
+    } else {
+        format!("{}...", chars[..lo].iter().collect::<String>().trim_end())
+    }
+}
+
+fn sync_hs_device_profile_fields(dst: &mut HeadsetSettings, src: &HeadsetSettings) {
+    dst.eq_enabled = src.eq_enabled;
+    dst.eq_preset = src.eq_preset;
+    dst.eq_gains_db = src.eq_gains_db;
+    dst.active_profile_name = src.active_profile_name.clone();
+    dst.auto_preamp = src.auto_preamp;
+    dst.manual_preamp_db = src.manual_preamp_db;
+    dst.surround_mode = src.surround_mode;
+    dst.surround_intensity_pct = src.surround_intensity_pct;
+    dst.surround_width_pct = src.surround_width_pct;
+    dst.surround_room_pct = src.surround_room_pct;
+    dst.surround_clarity_db = src.surround_clarity_db;
+    dst.speaker_mask = src.speaker_mask;
+    dst.bass_boost_pct = src.bass_boost_pct;
+    dst.balance_pct = src.balance_pct;
+    dst.ambience_enabled = src.ambience_enabled;
+    dst.ambience_pct = src.ambience_pct;
+    dst.fidelity_enabled = src.fidelity_enabled;
+    dst.fidelity_pct = src.fidelity_pct;
+    dst.night_mode_enabled = src.night_mode_enabled;
+    dst.night_mode_pct = src.night_mode_pct;
+    dst.spatial_enabled = src.spatial_enabled;
+    dst.spatial_pct = src.spatial_pct;
+    dst.pitch_enabled = src.pitch_enabled;
+    dst.pitch_semitones = src.pitch_semitones;
+    dst.pitch_preserve_formants = src.pitch_preserve_formants;
+}
+
+fn sync_hs_changed_fx_fields(
+    dst: &mut HeadsetSettings,
+    prev: &HeadsetSettings,
+    next: &HeadsetSettings,
+) {
+    if prev.auto_preamp != next.auto_preamp {
+        dst.auto_preamp = next.auto_preamp;
+    }
+    if (prev.manual_preamp_db - next.manual_preamp_db).abs() > 0.001 {
+        dst.manual_preamp_db = next.manual_preamp_db;
+    }
+    if prev.surround_intensity_pct != next.surround_intensity_pct {
+        dst.surround_intensity_pct = next.surround_intensity_pct;
+    }
+    if prev.surround_width_pct != next.surround_width_pct {
+        dst.surround_width_pct = next.surround_width_pct;
+    }
+    if prev.surround_room_pct != next.surround_room_pct {
+        dst.surround_room_pct = next.surround_room_pct;
+    }
+    if (prev.surround_clarity_db - next.surround_clarity_db).abs() > 0.001 {
+        dst.surround_clarity_db = next.surround_clarity_db;
+    }
+    if prev.speaker_mask != next.speaker_mask {
+        dst.speaker_mask = next.speaker_mask;
+    }
+    if prev.bass_boost_pct != next.bass_boost_pct {
+        dst.bass_boost_pct = next.bass_boost_pct;
+    }
+    if prev.balance_pct != next.balance_pct {
+        dst.balance_pct = next.balance_pct;
+    }
+    if prev.ambience_enabled != next.ambience_enabled {
+        dst.ambience_enabled = next.ambience_enabled;
+    }
+    if prev.ambience_pct != next.ambience_pct {
+        dst.ambience_pct = next.ambience_pct;
+    }
+    if prev.fidelity_enabled != next.fidelity_enabled {
+        dst.fidelity_enabled = next.fidelity_enabled;
+    }
+    if prev.fidelity_pct != next.fidelity_pct {
+        dst.fidelity_pct = next.fidelity_pct;
+    }
+    if prev.night_mode_enabled != next.night_mode_enabled {
+        dst.night_mode_enabled = next.night_mode_enabled;
+    }
+    if prev.night_mode_pct != next.night_mode_pct {
+        dst.night_mode_pct = next.night_mode_pct;
+    }
+    if prev.spatial_enabled != next.spatial_enabled {
+        dst.spatial_enabled = next.spatial_enabled;
+    }
+    if prev.spatial_pct != next.spatial_pct {
+        dst.spatial_pct = next.spatial_pct;
+    }
+    if prev.pitch_enabled != next.pitch_enabled {
+        dst.pitch_enabled = next.pitch_enabled;
+    }
+    if (prev.pitch_semitones - next.pitch_semitones).abs() > 0.001 {
+        dst.pitch_semitones = next.pitch_semitones;
+    }
+    if prev.pitch_preserve_formants != next.pitch_preserve_formants {
+        dst.pitch_preserve_formants = next.pitch_preserve_formants;
+    }
+}
+
+/// Clean full-width playback output capsule. Clicking any row immediately switches
+/// Windows' default playback endpoint; the active device carries a solid `DEFAULT` pill.
+fn draw_output_device_row(
+    ui: &mut Ui,
+    label: &str,
+    tooltip: Option<&str>,
+    selected: bool,
+    is_default: bool,
+) -> bool {
+    let w = ui.available_width();
+    let row_h = 34.0_f32;
+    let (r, mut resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
+    if let Some(tip) = tooltip {
+        resp = resp.on_hover_text(tip);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let hov = resp.hovered();
+    let p = ui.painter();
+    let bg = if selected {
+        Color32::from_rgb(24, 26, 33)
+    } else if hov {
+        Color32::from_rgb(20, 22, 29)
+    } else {
+        Color32::from_rgb(16, 17, 21)
+    };
+    let border = if selected {
+        BORDER_STRONG
+    } else if hov {
+        BORDER_SUB
+    } else {
+        Color32::from_rgb(27, 29, 36)
+    };
+    p.rect_filled(r, CornerRadius::same(8), bg);
+    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+
+    if selected {
+        p.circle_filled(pos2(r.left() + 12.0, r.center().y), 3.1, INK_PURE);
+    } else {
+        p.circle_stroke(pos2(r.left() + 12.0, r.center().y), 2.8, Stroke::new(1.0_f32, BORDER_STRONG));
+    }
+
+    let pill_w = if is_default { 70.0_f32 } else { 0.0_f32 };
+    let font = if selected { font_semi(11.1) } else { font_reg(11.0) };
+    let text_avail = (w - 30.0 - pill_w - if is_default { 14.0 } else { 8.0 }).max(76.0);
+    let text = fit_text_to_width(p, label, font.clone(), text_avail);
+    p.text(
+        pos2(r.left() + 23.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        font,
+        if selected { INK_PURE } else { INK_HIGH },
+    );
+
+    if is_default {
+        let pill_r = Rect::from_min_size(pos2(r.right() - pill_w - 6.0, r.center().y - 10.5), vec2(pill_w, 21.0));
+        p.rect_filled(pill_r, CornerRadius::same(10), INK_PURE);
+        let check_x = pill_r.left() + 11.0;
+        let cy = pill_r.center().y;
+        p.line_segment(
+            [pos2(check_x - 2.6, cy + 0.1), pos2(check_x - 0.8, cy + 2.0)],
+            Stroke::new(1.35_f32, INK_ON_LIGHT),
+        );
+        p.line_segment(
+            [pos2(check_x - 0.8, cy + 2.0), pos2(check_x + 2.6, cy - 2.1)],
+            Stroke::new(1.35_f32, INK_ON_LIGHT),
+        );
+        p.text(
+            pos2(pill_r.center().x + 4.5, cy),
+            egui::Align2::CENTER_CENTER,
+            "DEFAULT",
+            font_semi(8.1),
+            INK_ON_LIGHT,
+        );
+    }
+
+    resp.clicked()
+}
+
+pub(crate) fn draw_output_menu_item(
+    ui: &mut Ui,
+    label: &str,
+    tooltip: Option<&str>,
+    badge: Option<&str>,
+    selected: bool,
+) -> bool {
+    let w = ui.available_width();
+    let (r, mut resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+    if let Some(tip) = tooltip {
+        resp = resp.on_hover_text(tip);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if selected {
+        Color32::from_rgb(24, 25, 31)
+    } else if resp.hovered() {
+        BG_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(7), bg);
+    if selected {
+        p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
+        p.circle_filled(pos2(r.left() + 11.0, r.center().y), 3.0, INK_PURE);
+    } else {
+        p.circle_stroke(pos2(r.left() + 11.0, r.center().y), 2.8, Stroke::new(1.0_f32, BORDER_STRONG));
+    }
+    let font = if selected { font_semi(11.0) } else { font_reg(11.0) };
+    let text_avail = (w - 30.0 - if badge.is_some() { 62.0 } else { 8.0 }).max(80.0);
+    let text = fit_text_to_width(p, label, font.clone(), text_avail);
+    p.text(
+        pos2(r.left() + 22.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        font,
+        if selected { INK_PURE } else { INK_HIGH },
+    );
+    if let Some(b) = badge {
+        let is_default_badge = b.eq_ignore_ascii_case("default");
+        let bw = if is_default_badge { 54.0 } else { 44.0 };
+        let br = Rect::from_min_size(pos2(r.right() - bw - 6.0, r.center().y - 8.0), vec2(bw, 16.0));
+        if is_default_badge {
+            // Solid pure-white read-only status pill so it never looks like the outlined "Set Default" button
+            p.rect_filled(br, CornerRadius::same(8), INK_PURE);
+            p.text(br.center(), egui::Align2::CENTER_CENTER, b, font_semi(7.8), INK_ON_LIGHT);
+        } else {
+            p.rect_filled(br, CornerRadius::same(5), BG_TRACK);
+            p.rect_stroke(br, CornerRadius::same(5), Stroke::new(0.8_f32, BORDER_HAIR), StrokeKind::Inside);
+            p.text(br.center(), egui::Align2::CENTER_CENTER, b, font_med(8.6), INK_MID);
+        }
+    }
+    resp.clicked()
+}
+
+fn rail_device_button(
+    ui: &mut Ui,
+    id: &'static str,
+    rect: Rect,
+    selected: bool,
+    dot_col: Color32,
+    caption: &str,
+    tooltip: &str,
+    draw_icon: impl FnOnce(&egui::Painter, Pos2, Color32),
+) -> Response {
+    let resp = ui.interact(rect, ui.id().with(id), Sense::click());
+    let hov = resp.hovered();
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, CornerRadius::same(11), BG_CARD);
+        p.rect_stroke(rect, CornerRadius::same(11), Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
+        let bar = Rect::from_center_size(pos2(rect.left() - 8.0, rect.center().y), vec2(3.0, 22.0));
+        p.rect_filled(bar, CornerRadius::same(2), INK_PURE);
+    } else if hov {
+        p.rect_filled(rect, CornerRadius::same(11), BG_HOVER);
+    }
+    let fg = if selected { INK_PURE } else if hov { INK_HIGH } else { INK_MID };
+    draw_icon(p, pos2(rect.center().x, rect.center().y - 7.0), fg);
+    p.circle_filled(pos2(rect.right() - 8.0, rect.top() + 8.0), 2.5, dot_col);
+    p.text(
+        pos2(rect.center().x, rect.bottom() - 10.5),
+        egui::Align2::CENTER_CENTER,
+        caption,
+        font_med(9.2),
+        if selected { INK_HIGH } else { INK_DIM },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
 fn draw_icon_shield(p: &egui::Painter, c: Pos2, col: Color32) {
     let pts = vec![
         pos2(c.x, c.y - 6.6),
@@ -7521,23 +10996,126 @@ fn draw_icon_info(p: &egui::Painter, c: Pos2, col: Color32) {
     );
 }
 
+fn draw_icon_keyboard(p: &egui::Painter, c: Pos2, col: Color32) {
+    let r = Rect::from_center_size(c, vec2(12.2, 8.2));
+    p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.25_f32, col), StrokeKind::Inside);
+    for row_y in [c.y - 1.5, c.y + 0.5] {
+        for dx in [-3.4_f32, -1.1, 1.1, 3.4] {
+            p.circle_filled(pos2(c.x + dx, row_y), 0.65, col);
+        }
+    }
+    p.line_segment(
+        [pos2(c.x - 2.6, c.y + 2.3), pos2(c.x + 2.6, c.y + 2.3)],
+        Stroke::new(1.1_f32, col),
+    );
+}
+
 fn draw_icon_refresh(p: &egui::Painter, c: Pos2, col: Color32) {
-    let r = 5.0;
-    let start_a = -0.35_f32;
-    let end_a = start_a + std::f32::consts::TAU * 0.76;
-    let pts: Vec<Pos2> = (0..=16)
-        .map(|i| {
-            let t = i as f32 / 16.0;
-            let a = start_a + t * (end_a - start_a);
-            pos2(c.x + a.cos() * r, c.y + a.sin() * r)
-        })
-        .collect();
-    p.add(egui::Shape::line(pts, Stroke::new(1.35_f32, col)));
-    let tip = pos2(c.x + end_a.cos() * r, c.y + end_a.sin() * r);
-    let back = vec2(end_a.sin(), -end_a.cos()); // opposite clockwise tangent
-    let out = vec2(end_a.cos(), end_a.sin());
-    p.line_segment([tip, tip + (back + out * 0.7).normalized() * 3.0], Stroke::new(1.3_f32, col));
-    p.line_segment([tip, tip + (back - out * 0.7).normalized() * 3.0], Stroke::new(1.3_f32, col));
+    // Symmetric dual-arc circular refresh icon with crisp filled triangular arrowheads
+    let r = 5.0_f32;
+    let stroke = Stroke::new(1.3_f32, col);
+    for base_a in [0.18_f32, std::f32::consts::PI + 0.18_f32] {
+        let arc_len = 2.08_f32; // ~119 deg per arc for balanced open gaps
+        let end_a = base_a + arc_len;
+        let pts: Vec<Pos2> = (0..=14)
+            .map(|i| {
+                let a = base_a + arc_len * (i as f32 / 14.0);
+                pos2(c.x + a.cos() * r, c.y + a.sin() * r)
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, stroke));
+
+        // Solid equilateral arrowhead aligned cleanly along the tangent at arc end
+        let tip = pos2(c.x + end_a.cos() * r, c.y + end_a.sin() * r);
+        let fwd = vec2(-end_a.sin(), end_a.cos());
+        let out = vec2(end_a.cos(), end_a.sin());
+        let tri = vec![
+            tip + fwd * 1.9,
+            tip - fwd * 1.6 + out * 2.0,
+            tip - fwd * 1.6 - out * 2.0,
+        ];
+        p.add(egui::Shape::convex_polygon(tri, col, Stroke::NONE));
+    }
+}
+
+fn egui_key_to_win32_vk(key: egui::Key) -> Option<u32> {
+    use egui::Key;
+    Some(match key {
+        Key::A => b'A' as u32,
+        Key::B => b'B' as u32,
+        Key::C => b'C' as u32,
+        Key::D => b'D' as u32,
+        Key::E => b'E' as u32,
+        Key::F => b'F' as u32,
+        Key::G => b'G' as u32,
+        Key::H => b'H' as u32,
+        Key::I => b'I' as u32,
+        Key::J => b'J' as u32,
+        Key::K => b'K' as u32,
+        Key::L => b'L' as u32,
+        Key::M => b'M' as u32,
+        Key::N => b'N' as u32,
+        Key::O => b'O' as u32,
+        Key::P => b'P' as u32,
+        Key::Q => b'Q' as u32,
+        Key::R => b'R' as u32,
+        Key::S => b'S' as u32,
+        Key::T => b'T' as u32,
+        Key::U => b'U' as u32,
+        Key::V => b'V' as u32,
+        Key::W => b'W' as u32,
+        Key::X => b'X' as u32,
+        Key::Y => b'Y' as u32,
+        Key::Z => b'Z' as u32,
+        Key::Num0 => b'0' as u32,
+        Key::Num1 => b'1' as u32,
+        Key::Num2 => b'2' as u32,
+        Key::Num3 => b'3' as u32,
+        Key::Num4 => b'4' as u32,
+        Key::Num5 => b'5' as u32,
+        Key::Num6 => b'6' as u32,
+        Key::Num7 => b'7' as u32,
+        Key::Num8 => b'8' as u32,
+        Key::Num9 => b'9' as u32,
+        Key::F1 => 0x70,
+        Key::F2 => 0x71,
+        Key::F3 => 0x72,
+        Key::F4 => 0x73,
+        Key::F5 => 0x74,
+        Key::F6 => 0x75,
+        Key::F7 => 0x76,
+        Key::F8 => 0x77,
+        Key::F9 => 0x78,
+        Key::F10 => 0x79,
+        Key::F11 => 0x7A,
+        Key::F12 => 0x7B,
+        Key::ArrowUp => 0x26,
+        Key::ArrowDown => 0x28,
+        Key::ArrowLeft => 0x25,
+        Key::ArrowRight => 0x27,
+        Key::Space => 0x20,
+        Key::Tab => 0x09,
+        Key::Enter => 0x0D,
+        Key::Backspace => 0x08,
+        Key::Insert => 0x2D,
+        Key::Delete => 0x2E,
+        Key::Home => 0x24,
+        Key::End => 0x23,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::Minus => 0xBD,
+        Key::Equals => 0xBB,
+        Key::OpenBracket => 0xDB,
+        Key::CloseBracket => 0xDD,
+        Key::Backslash => 0xDC,
+        Key::Semicolon => 0xBA,
+        Key::Quote => 0xDE,
+        Key::Comma => 0xBC,
+        Key::Period => 0xBE,
+        Key::Slash => 0xBF,
+        Key::Backtick => 0xC0,
+        _ => return None,
+    })
 }
 
 fn draw_icon_bolt(p: &egui::Painter, c: Pos2, col: Color32) {
@@ -7617,7 +11195,7 @@ fn format_duration_label(secs: u16, options: &[(u16, &str)]) -> String {
         .unwrap_or_else(|| format!("{secs} sec"))
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+pub(crate) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     Color32::from_rgba_unmultiplied(
         (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
@@ -7693,22 +11271,67 @@ mod tests {
                 poll_history: VecDeque::new(),
                 poll_last_sample: Instant::now(),
                 anim_clock: Instant::now(),
-                tab_switched_at: Instant::now() - Duration::from_secs(1),
+                tab_switched_at: None,
                 had_first_snapshot: true,
                 state_transition: None,
                 display_glow_rgb: [255.0, 255.0, 255.0],
                 display_glow_alpha: 1.0,
                 last_frame_at: Instant::now(),
                 active_button_pin: 3,
-            hdr_seq: [0; 7],
-            hdr_seq_at: Instant::now(),
+                hdr_seq: [0; 7],
+                hdr_seq_at: Instant::now(),
                 row_heights: HashMap::new(),
+                active_device: ActiveDevice::Mouse,
+                robx_tab: RobXTab::Rob3D,
+                hs_cmd_tx: std::sync::mpsc::channel().0,
+                hs_evt_rx: std::sync::mpsc::channel().1,
+                hs_snap: HeadsetSnapshot {
+                    connected: true,
+                    robx_has_output: true,
+                    ..Default::default()
+                },
+                hs_draft: HeadsetSettings::default(),
+                hs_synced_once: true,
+                boom_notice_dismissed: false,
+                robx_output_menu_open: false,
+                robx_eq_profiles_open: false,
+                robx_new_profile_name: String::new(),
+                robx_eq_selected_band: 0,
+                robx_eq_focused: false,
+                robx_eq_edit_band: None,
+                robx_eq_edit_text: String::new(),
+                robx_eq_edit_just_opened: false,
+                robx_eq_drag_grab_dy: 0.0,
+                robx_eq_drag_start_y: 0.0,
+                robx_eq_drag_moved: false,
+                robx_eq_committed_gains: [0.0; 10],
+                robx_eq_committed_preset: EqPreset::StudioFlat,
+                robx_eq_committed_profile: None,
+                robx_pitch_drag_frac: 0.0,
+                rob3d_sweep_start: None,
+                rob3d_lr_sweep_start: None,
+                rob3d_ping_spk: None,
+                rob3d_mute_spk: [None; 8],
+                robx_vol_editing: false,
+                robx_vol_edit_text: String::new(),
+                robx_vol_edit_just_opened: false,
+                last_vol_sfx_at: None,
+                display_out_peak: 0.0,
+                display_mic_peak: 0.0,
+                display_spectrum: [0.0; 10],
+                robx_toggle_grace_until: None,
+                display_app_peaks: HashMap::new(),
+                app_icon_cache: HashMap::new(),
                 diag: SystemDiagnostics::default(),
                 update_state: UpdateState::Idle,
                 about_open: false,
-                about_opened_at: Instant::now() - Duration::from_secs(1),
+                about_opened_at: None,
+                hotkeys_open: false,
+                hotkeys_opened_at: None,
+                hotkey_capture_key: None,
                 win_pointer: WinPointerSettings::default(),
                 win_pointer_client: None,
+                pending_tray_nav: Arc::new(Mutex::new(None)),
                 logs: VecDeque::new(),
                 toast: None,
             }
@@ -7726,6 +11349,7 @@ mod tests {
             let mut body_opt = Some(body);
             let mut out = None;
             let _ = ctx.run(input, |ctx| {
+                self.ui_device_rail(ctx);
                 self.ui_top_bar(ctx);
                 self.ui_bottom_bar(ctx);
                 let canvas = Frame::NONE.fill(BG_VOID).inner_margin(Margin {
@@ -7779,24 +11403,27 @@ mod tests {
 
     #[test]
     fn top_bar_telemetry_cards_share_exact_height_and_baseline() {
-        for (vw, vh) in [(1080.0_f32, 760.0_f32), (920.0_f32, 640.0_f32), (1920.0_f32, 1080.0_f32)] {
-            let ctx = egui::Context::default();
-            install_fonts(&ctx);
-            apply_monochrome_theme(&ctx);
-            let mut app = FirmXApp::new_for_test();
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(vw, vh)));
-            let mut cards = [Rect::NOTHING; 3];
-            let _ = ctx.run(input, |ctx| {
-                cards = app.ui_top_bar_measured(ctx);
-            });
-            for c in &cards {
-                assert!((c.height() - 50.0).abs() <= 0.5, "vw={vw}: card height mismatch: {c:?}");
-                assert!((c.top() - cards[0].top()).abs() <= 0.5, "vw={vw}: top edge mismatch");
-                assert!((c.bottom() - cards[0].bottom()).abs() <= 0.5, "vw={vw}: bottom edge mismatch");
+        for dev in [ActiveDevice::Mouse, ActiveDevice::RobX, ActiveDevice::Headset] {
+            for (vw, vh) in [(1144.0_f32, 760.0_f32), (984.0_f32, 640.0_f32), (1920.0_f32, 1080.0_f32)] {
+                let ctx = egui::Context::default();
+                install_fonts(&ctx);
+                apply_monochrome_theme(&ctx);
+                let mut app = FirmXApp::new_for_test();
+                app.active_device = dev;
+                let mut input = egui::RawInput::default();
+                input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(vw, vh)));
+                let mut cards = [Rect::NOTHING; 3];
+                let _ = ctx.run(input, |ctx| {
+                    cards = app.ui_top_bar_measured(ctx);
+                });
+                for c in &cards {
+                    assert!((c.height() - 50.0).abs() <= 0.5, "dev={dev:?} vw={vw}: card height mismatch: {c:?}");
+                    assert!((c.top() - cards[0].top()).abs() <= 0.5, "dev={dev:?} vw={vw}: top edge mismatch");
+                    assert!((c.bottom() - cards[0].bottom()).abs() <= 0.5, "dev={dev:?} vw={vw}: bottom edge mismatch");
+                }
+                assert!((cards[0].right() - cards[1].left()).abs() <= 0.5, "dev={dev:?} vw={vw}: card0/1 not flush");
+                assert!((cards[1].right() - cards[2].left()).abs() <= 0.5, "dev={dev:?} vw={vw}: card1/2 not flush");
             }
-            assert!((cards[0].right() - cards[1].left()).abs() <= 0.5, "vw={vw}: poll/dpi not flush");
-            assert!((cards[1].right() - cards[2].left()).abs() <= 0.5, "vw={vw}: dpi/bat not flush");
         }
     }
 
@@ -7811,7 +11438,7 @@ mod tests {
 
     #[test]
     fn performance_bento_rows_align_heights_and_fit_windowed_view() {
-        for (vw, vh) in [(1080.0_f32, 760.0_f32), (920.0_f32, 640.0_f32), (1920.0_f32, 1080.0_f32)] {
+        for (vw, vh) in [(1144.0_f32, 760.0_f32), (984.0_f32, 640.0_f32), (1920.0_f32, 1080.0_f32)] {
             let ctx = egui::Context::default();
             install_fonts(&ctx);
             apply_monochrome_theme(&ctx);
@@ -7851,10 +11478,10 @@ mod tests {
             assert!(r2[0].top() >= r1[0].bottom() + 8.0, "vw={vw}: row 2 below row 1");
             assert!(r3.top() >= r2[0].bottom() + 8.0, "vw={vw}: row 3 below row 2");
 
-            if (vw - 1080.0).abs() < 1.0 {
+            if (vw - 1144.0).abs() < 1.0 {
                 assert!(
                     r3.bottom() <= vh - 42.0 - 6.0,
-                    "Performance tab should fit in one view at 1080×760 without scrolling: r3.bottom={} > limit={}",
+                    "Performance tab should fit in one view at 1144×760 without scrolling: r3.bottom={} > limit={}",
                     r3.bottom(),
                     vh - 48.0
                 );
@@ -7869,12 +11496,12 @@ mod tests {
     #[test]
     fn light_option_b_two_column_layout_has_mouse_left_and_receiver_right() {
         for (vw, vh, has_4k, eff) in [
-            (1080.0_f32, 760.0_f32, true, LedEffect::Solid),
-            (1080.0_f32, 760.0_f32, true, LedEffect::Battery),
-            (1080.0_f32, 760.0_f32, true, LedEffect::Rainbow),
-            (900.0_f32, 620.0_f32, true, LedEffect::Solid),
+            (1144.0_f32, 760.0_f32, true, LedEffect::Solid),
+            (1144.0_f32, 760.0_f32, true, LedEffect::Battery),
+            (1144.0_f32, 760.0_f32, true, LedEffect::Rainbow),
+            (964.0_f32, 620.0_f32, true, LedEffect::Solid),
             (1920.0_f32, 1080.0_f32, true, LedEffect::Battery),
-            (1080.0_f32, 760.0_f32, false, LedEffect::Solid),
+            (1144.0_f32, 760.0_f32, false, LedEffect::Solid),
         ] {
             let ctx = egui::Context::default();
             install_fonts(&ctx);
@@ -7905,10 +11532,10 @@ mod tests {
                 (left_rect.bottom() - right_rect.bottom()).abs() <= 2.0,
                 "vw={vw} has_4k={has_4k}: light cards not equal height ({left_rect:?} vs {right_rect:?})"
             );
-            if (vw - 1080.0).abs() < 1.0 {
+            if (vw - 1144.0).abs() < 1.0 {
                 assert!(
                     right_rect.bottom() <= vh - 42.0 - 4.0,
-                    "Light tab ({eff:?}) overflowed 1080x760: bottom={} > {}",
+                    "Light tab ({eff:?}) overflowed 1144x760: bottom={} > {}",
                     right_rect.bottom(),
                     vh - 46.0
                 );
@@ -7921,7 +11548,7 @@ mod tests {
 
     #[test]
     fn buttons_and_system_bento_equal_height_and_centered() {
-        for (vw, vh) in [(1060.0_f32, 720.0_f32), (1920.0_f32, 1080.0_f32)] {
+        for (vw, vh) in [(1124.0_f32, 720.0_f32), (1920.0_f32, 1080.0_f32)] {
             let ctx = egui::Context::default();
             install_fonts(&ctx);
             apply_monochrome_theme(&ctx);
@@ -8011,9 +11638,39 @@ mod tests {
     }
 
     #[test]
+    fn split_xy_toggle_off_unifies_stages_and_supports_revert() {
+        let mut app = FirmXApp::new_for_test();
+        app.draft.dpi_stages[0].x = 1600;
+        app.draft.dpi_stages[0].y = 1200;
+        app.draft.dpi_stages[1].x = 800;
+        app.draft.dpi_stages[1].y = 600;
+        app.snap.config = Some(app.draft.clone());
+        app.split_xy_dpi = true;
+
+        // Toggling Split X/Y OFF without dragging sliders must unify all stages & expose Apply/Cancel
+        app.set_split_xy_dpi(false);
+        assert!(!app.split_xy_dpi);
+        assert_eq!(app.draft.dpi_stages[0].x, 1600);
+        assert_eq!(app.draft.dpi_stages[0].y, 1600);
+        assert_eq!(app.draft.dpi_stages[1].x, 800);
+        assert_eq!(app.draft.dpi_stages[1].y, 800);
+        assert!(app.dpi_revert.is_some());
+        app.prune_unchanged_reverts();
+        assert!(app.dpi_revert.is_some(), "unifying Y=X is a real change and must stay revertible");
+
+        // Cancelling restores split X/Y values and toggle state
+        let rev = app.dpi_revert.take().unwrap();
+        app.draft.dpi_stages = rev.stages;
+        app.split_xy_dpi = rev.stages.iter().any(|st| st.x != st.y);
+        assert!(app.split_xy_dpi);
+        assert_eq!(app.draft.dpi_stages[0].y, 1200);
+        assert_eq!(app.draft.dpi_stages[1].y, 600);
+    }
+
+    #[test]
     fn dpi_option_a_fits_one_view_for_two_and_six_stages() {
         for count in [1u8, 2, 3, 4, 5, 6] {
-            for (vw, vh) in [(1080.0_f32, 760.0_f32), (1920.0_f32, 1080.0_f32)] {
+            for (vw, vh) in [(1144.0_f32, 760.0_f32), (1920.0_f32, 1080.0_f32)] {
                 let ctx = egui::Context::default();
                 install_fonts(&ctx);
                 apply_monochrome_theme(&ctx);
@@ -8034,10 +11691,10 @@ mod tests {
                     (r2[0].bottom() - r2[1].bottom()).abs() <= 2.0,
                     "count={count} vw={vw}: row 2 unequal height"
                 );
-                if (vw - 1080.0).abs() < 1.0 {
+                if (vw - 1144.0).abs() < 1.0 {
                     assert!(
                         r3.bottom() <= vh - 42.0 - 6.0,
-                        "count={count}: Performance tab overflowed 1080x760: r3.bottom={} > {}",
+                        "count={count}: Performance tab overflowed 1144x760: r3.bottom={} > {}",
                         r3.bottom(),
                         vh - 48.0
                     );
@@ -8054,7 +11711,7 @@ mod tests {
 
     #[test]
     fn responsive_zoom_scales_cleanly_in_fullscreen_without_oscillation() {
-        assert_eq!(compute_responsive_zoom(1080.0, 760.0, 1.0), 1.0);
+        assert_eq!(compute_responsive_zoom(1144.0, 760.0, 1.0), 1.0);
         let z_1080 = compute_responsive_zoom(1920.0, 1017.0, 1.0);
         assert!(
             (1.30..=1.34).contains(&z_1080),
@@ -8066,7 +11723,7 @@ mod tests {
             (1920.0_f32, 1017.0_f32),
             (1536.0_f32, 814.0_f32),
             (1356.0_f32, 921.6_f32),
-            (1080.0_f32, 760.0_f32),
+            (1144.0_f32, 760.0_f32),
         ] {
             let mut zoom = 1.0_f32;
             let mut history = Vec::new();
@@ -8136,11 +11793,207 @@ mod tests {
             ("app.rs", include_str!("app.rs")),
             ("tray.rs", include_str!("tray.rs")),
             ("worker.rs", include_str!("worker.rs")),
+            ("audio_dsp.rs", include_str!("audio_dsp.rs")),
+            ("headset.rs", include_str!("headset.rs")),
+            ("ui_headset.rs", include_str!("ui_headset.rs")),
+            ("hid_win.rs", include_str!("hid_win.rs")),
+            ("main.rs", include_str!("main.rs")),
+            ("robx_dsp/src/lib.rs", include_str!("../robx_dsp/src/lib.rs")),
         ] {
             assert!(
                 !src.contains(em),
                 "{name} still contains a U+2014 em-dash character"
             );
         }
+    }
+
+    #[test]
+    fn no_unchecked_instant_sub_in_sources() {
+        let needle = format!("{} Duration::", "-");
+        for (name, src) in [
+            ("app.rs", include_str!("app.rs")),
+            ("tray.rs", include_str!("tray.rs")),
+            ("worker.rs", include_str!("worker.rs")),
+            ("audio_dsp.rs", include_str!("audio_dsp.rs")),
+            ("headset.rs", include_str!("headset.rs")),
+            ("ui_headset.rs", include_str!("ui_headset.rs")),
+            ("hid_win.rs", include_str!("hid_win.rs")),
+            ("main.rs", include_str!("main.rs")),
+            ("robx_dsp/src/lib.rs", include_str!("../robx_dsp/src/lib.rs")),
+        ] {
+            let code_only: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !code_only.contains(&needle),
+                "{name} contains unchecked Instant - Duration subtraction"
+            );
+        }
+    }
+
+    #[test]
+    fn robx_and_headset_tabs_fit_single_view_and_equal_heights() {
+        for (vw, vh) in [(1144.0_f32, 760.0_f32), (1920.0_f32, 1080.0_f32)] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            apply_monochrome_theme(&ctx);
+            let mut app = FirmXApp::new_for_test();
+            app.active_device = ActiveDevice::RobX;
+
+            app.robx_tab = RobXTab::Rob3D;
+            let _ = app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_robx_3d_measured(ui));
+            let (sl, sr) = app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_robx_3d_measured(ui));
+            assert!((sl.bottom() - sr.bottom()).abs() <= 2.0, "vw={vw}: Rob3D height mismatch");
+            assert!(
+                (sl.width() - sr.width()).abs() <= 2.0 && sr.right() <= vw,
+                "vw={vw}: Rob3D horizontal overflow (left_w={}, right_w={}, right_edge={})",
+                sl.width(),
+                sr.width(),
+                sr.right()
+            );
+            if (vw - 1144.0).abs() < 1.0 {
+                assert!(
+                    sr.bottom() <= vh - 42.0 - 4.0,
+                    "Rob3D overflowed 1144x760: bottom={} > {}",
+                    sr.bottom(),
+                    vh - 46.0
+                );
+            }
+
+            app.robx_tab = RobXTab::Equalizer;
+            let _ = app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_robx_equalizer_measured(ui));
+            let eq_r = app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_robx_equalizer_measured(ui));
+            if (vw - 1144.0).abs() < 1.0 {
+                assert!(
+                    eq_r.bottom() <= vh - 42.0 - 4.0,
+                    "Equalizer overflowed 1144x760: bottom={} > {}",
+                    eq_r.bottom(),
+                    vh - 46.0
+                );
+            }
+
+            app.robx_tab = RobXTab::Engine;
+            let _ = app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_robx_engine_measured(ui));
+            let (el, er) = app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_robx_engine_measured(ui));
+            assert!(
+                (el.bottom() - er.bottom()).abs() <= 2.0,
+                "vw={vw}: Engine height mismatch: el={el:?} er={er:?}"
+            );
+            if (vw - 1144.0).abs() < 1.0 {
+                assert!(
+                    er.bottom() <= vh - 42.0 - 4.0,
+                    "Engine overflowed 1144x760: bottom={} > {}",
+                    er.bottom(),
+                    vh - 46.0
+                );
+            }
+
+            app.robx_tab = RobXTab::MicStudio;
+            let _ = app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_robx_mic_studio_measured(ui));
+            let (ml, mr) =
+                app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_robx_mic_studio_measured(ui));
+            assert!((ml.bottom() - mr.bottom()).abs() <= 2.0, "vw={vw}: MicStudio height mismatch");
+            if (vw - 1144.0).abs() < 1.0 {
+                assert!(
+                    mr.bottom() <= vh - 42.0 - 4.0,
+                    "MicStudio overflowed 1144x760: bottom={} > {}",
+                    mr.bottom(),
+                    vh - 46.0
+                );
+            }
+
+            app.robx_tab = RobXTab::AppMixer;
+            let _ = app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_robx_app_mixer_measured(ui));
+            let am = app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_robx_app_mixer_measured(ui));
+            assert!(
+                am.height() >= 420.0,
+                "vw={vw}: AppMixer collapsed vertically: height={}",
+                am.height()
+            );
+            if (vw - 1144.0).abs() < 1.0 {
+                assert!(
+                    am.bottom() <= vh - 42.0 - 4.0,
+                    "AppMixer overflowed 1144x760: bottom={} > {}",
+                    am.bottom(),
+                    vh - 46.0
+                );
+            }
+
+            app.active_device = ActiveDevice::Headset;
+            let _ = app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_whg03p_hardware_measured(ui));
+            let (hl, hr) =
+                app.run_centered_frame(&ctx, vw, vh, |a, ui| a.ui_whg03p_hardware_measured(ui));
+            assert!((hl.bottom() - hr.bottom()).abs() <= 2.0, "vw={vw}: WHG03P hardware height mismatch");
+            if (vw - 1144.0).abs() < 1.0 {
+                assert!(
+                    hr.bottom() <= vh - 42.0 - 4.0,
+                    "WHG03P hardware overflowed 1144x760: bottom={} > {}",
+                    hr.bottom(),
+                    vh - 46.0
+                );
+            }
+        }
+
+        // Also verify narrowed window widths keep WHG03P & RobX Engine clean with zero cut-off
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        apply_monochrome_theme(&ctx);
+        let mut app = FirmXApp::new_for_test();
+        app.active_device = ActiveDevice::Headset;
+        let _ = app.run_centered_frame(&ctx, 840.0, 740.0, |a, ui| a.ui_whg03p_hardware_measured(ui));
+        let (hl, hr) =
+            app.run_centered_frame(&ctx, 840.0, 740.0, |a, ui| a.ui_whg03p_hardware_measured(ui));
+        assert!((hl.bottom() - hr.bottom()).abs() <= 2.0, "narrow 840px WHG03P height mismatch");
+
+        app.active_device = ActiveDevice::RobX;
+        app.robx_tab = RobXTab::Engine;
+        for (nw, nh) in [(840.0_f32, 740.0_f32), (960.0_f32, 740.0_f32)] {
+            let _ = app.run_centered_frame(&ctx, nw, nh, |a, ui| a.ui_robx_engine_measured(ui));
+            let (el, er) = app.run_centered_frame(&ctx, nw, nh, |a, ui| a.ui_robx_engine_measured(ui));
+            assert!(el.right() <= nw + 1.0 && er.right() <= nw + 1.0, "Engine horizontal cut-off at {nw}px: el={el:?} er={er:?}");
+        }
+    }
+
+    #[test]
+    fn friendly_output_device_name_formats_windows_endpoints_cleanly() {
+        assert_eq!(
+            friendly_output_device_name(
+                "Headphones (Studio Pro WHG03P)",
+                Some(HeadsetLinkMode::Wireless24G)
+            ),
+            "Studio Pro WHG03P"
+        );
+        assert_eq!(
+            friendly_output_device_name(
+                "Headphones (3- Studio Pro WHG03P)",
+                Some(HeadsetLinkMode::Bluetooth)
+            ),
+            "Studio Pro WHG03P · Bluetooth"
+        );
+        assert_eq!(
+            friendly_output_device_name(
+                "Headphones (2- Studio Pro WHG03P)",
+                Some(HeadsetLinkMode::WiredUsb)
+            ),
+            "Studio Pro WHG03P · USB-C"
+        );
+        assert_eq!(
+            friendly_output_device_name("Headset (Studio Pro WHG03P Hands-Free)", None),
+            "Studio Pro · Hands-Free"
+        );
+        assert_eq!(
+            friendly_output_device_name("Speakers (Realtek(R) Audio)", None),
+            "Realtek Speakers"
+        );
+        assert_eq!(
+            friendly_output_device_name("Headphones (Realtek High Definition Audio)", None),
+            "Realtek Headphones"
+        );
+        assert_eq!(
+            friendly_output_device_name("VG27AQ (NVIDIA High Definition Audio)", None),
+            "VG27AQ"
+        );
     }
 }

@@ -12,7 +12,7 @@ use crate::protocol::{
     OP_PC_DRIVER_STATUS, OP_READ_BATTERY, OP_READ_FLASH, OP_READ_ONLINE, OP_READ_VERSION,
     OP_SET_DONGLE_LED, OP_SET_LONG_RANGE, OP_WRITE_FLASH, REPORT_LEN,
 };
-use crate::tray::{is_own_window_visible, ms_since_last_mouse_input, TrayHandle, TrayView, APP_VERSION};
+use crate::tray::{is_own_window_visible, ms_since_last_mouse_input, TrayHandle, APP_VERSION};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -149,9 +149,11 @@ pub struct DeviceSnapshot {
     pub battery_mv: Option<u16>,
     pub battery_settling: bool,
     pub charging: bool,
+    pub learned_full_mv: Option<u16>,
     pub dongle_led_on: bool,
     pub dongle_led_rgb: [u8; 3],
     pub dongle_battery_mode: bool,
+    pub dongle_follow_dpi: bool,
     pub dongle_battery_colors: [[u8; 3]; 3],
     pub dongle_battery_brightness_pct: u8,
     pub effect_running: bool,
@@ -179,9 +181,11 @@ impl Default for DeviceSnapshot {
             battery_mv: None,
             battery_settling: false,
             charging: false,
+            learned_full_mv: None,
             dongle_led_on: false,
             dongle_led_rgb: FACTORY_WHITE_RGB,
             dongle_battery_mode: false,
+            dongle_follow_dpi: false,
             dongle_battery_colors: DEFAULT_BATTERY_TIER_COLORS,
             dongle_battery_brightness_pct: 100,
             effect_running: false,
@@ -205,15 +209,22 @@ pub enum UiCommand {
     PreviewDongleColor { rgb: [u8; 3] },
     /// Re-syncs the 4K receiver back to the live Battery tier color.
     ResumeDongleBatteryMode,
+    /// Switches back to Battery mode preserving the user's saved tier colors & brightness.
+    EnableDongleBatteryMode,
     ApplyDongleBatteryMode {
         colors: [[u8; 3]; 3],
         brightness_pct: u8,
         quiet: bool,
     },
+    SetDongleFollowDpi {
+        enabled: bool,
+        brightness_pct: u8,
+    },
     RestoreDongleLed {
         on: bool,
         rgb: [u8; 3],
         battery_mode: bool,
+        follow_dpi: bool,
         battery_colors: [[u8; 3]; 3],
         battery_brightness_pct: u8,
     },
@@ -318,11 +329,11 @@ struct WorkerState {
     active_effect: Option<ActiveEffect>,
     effect_phase_secs: f32,
     last_phase_advance: Instant,
-    last_effect_done: Instant,
-    last_dongle_poll: Instant,
-    last_battery_poll: Instant,
-    last_dpi_poll: Instant,
-    last_sync_scan: Instant,
+    last_effect_done: Option<Instant>,
+    last_dongle_poll: Option<Instant>,
+    last_battery_poll: Option<Instant>,
+    last_dpi_poll: Option<Instant>,
+    last_sync_scan: Option<Instant>,
     driver_mode_sent: bool,
     smoothed_mv: Option<f32>,
     last_charging_state: Option<bool>,
@@ -345,6 +356,7 @@ impl WorkerState {
         let settings = load_app_settings();
         let threshold = settings.low_battery_threshold;
         let bat_mode = settings.dongle_battery_mode;
+        let follow_dpi = settings.dongle_follow_dpi && !bat_mode;
         let bat_colors = settings.dongle_battery_colors;
         let bat_bright = settings.dongle_battery_brightness_pct;
         Self {
@@ -356,20 +368,22 @@ impl WorkerState {
             snap: DeviceSnapshot {
                 dongle_led_rgb: FACTORY_WHITE_RGB,
                 dongle_battery_mode: bat_mode,
+                dongle_follow_dpi: follow_dpi,
                 dongle_battery_colors: bat_colors,
                 dongle_battery_brightness_pct: bat_bright,
                 low_battery_threshold: threshold,
+                learned_full_mv: settings.learned_full_mv,
                 ..Default::default()
             },
             last_nonzero_rgb: FACTORY_WHITE_RGB,
             active_effect: None,
             effect_phase_secs: 0.0,
             last_phase_advance: now,
-            last_effect_done: now,
-            last_dongle_poll: now - Duration::from_secs(10),
-            last_battery_poll: now - Duration::from_secs(30),
-            last_dpi_poll: now - Duration::from_secs(10),
-            last_sync_scan: now - Duration::from_secs(10),
+            last_effect_done: None,
+            last_dongle_poll: None,
+            last_battery_poll: None,
+            last_dpi_poll: None,
+            last_sync_scan: None,
             driver_mode_sent: false,
             smoothed_mv: None,
             last_charging_state: None,
@@ -393,16 +407,39 @@ impl WorkerState {
     }
 
     fn emit_snapshot(&self) {
-        self.tray.update(TrayView {
-            receiver_connected: self.snap.receiver_connected,
-            has_receiver_led: self.snap.has_4k_dongle_present,
-            mouse_online: self.snap.mouse_online,
-            battery_pct: self.snap.battery_pct,
-            battery_mv: self.snap.battery_mv,
-            charging: self.snap.charging,
-            battery_updating: self.snap.battery_settling && !self.snap.charging,
-            dongle_led_on: self.snap.dongle_led_on,
-            low_battery_alert: self.snap.low_battery_alert_active,
+        self.tray.update_mouse(|v| {
+            v.receiver_connected = self.snap.receiver_connected;
+            v.has_receiver_led = self.snap.has_4k_dongle_present;
+            v.mouse_online = self.snap.mouse_online;
+            v.battery_pct = self.snap.battery_pct;
+            v.battery_mv = self.snap.battery_mv;
+            v.charging = self.snap.charging;
+            v.battery_updating = self.snap.battery_settling && !self.snap.charging;
+            v.dongle_led_on = self.snap.dongle_led_on;
+            v.dongle_battery_mode = self.snap.dongle_battery_mode;
+            v.dongle_follow_dpi = self.snap.dongle_follow_dpi;
+            v.supports_4k_polling = self.snap.connection_kind.supports_high_polling();
+            if let Some(cfg) = self.snap.config.as_ref() {
+                v.polling_hz = cfg.polling_hz;
+                v.dpi_active = cfg.dpi_active;
+                let cnt = cfg.dpi_count.clamp(1, 6) as usize;
+                v.dpi_stages = (0..cnt)
+                    .map(|i| {
+                        let st = cfg.dpi_stages[i];
+                        let val_txt = if st.x == st.y {
+                            format!("{} DPI", st.x)
+                        } else {
+                            format!("{}/{} DPI", st.x, st.y)
+                        };
+                        (format!("Stage {} · {val_txt}", i + 1), i == cfg.dpi_active as usize)
+                    })
+                    .collect();
+            } else {
+                v.polling_hz = 0;
+                v.dpi_active = 0;
+                v.dpi_stages.clear();
+            }
+            v.low_battery_alert = self.snap.low_battery_alert_active;
         });
         self.emit(WorkerEvent::Snapshot(Box::new(self.snap.clone())));
     }
@@ -433,12 +470,23 @@ impl WorkerState {
                             Duration::from_millis((IDLE_RESUME_MS - idle_ms).min(100).max(20))
                         } else {
                             let period = Duration::from_millis(eff.pace.interval_ms());
-                            period
-                                .saturating_sub(self.last_effect_done.elapsed())
+                            self.last_effect_done
+                                .map(|t| period.saturating_sub(t.elapsed()))
+                                .unwrap_or(Duration::ZERO)
                                 .min(Duration::from_millis(120))
                         }
                     }
-                    _ => Duration::from_millis(250),
+                    _ => {
+                        if is_own_window_visible()
+                            && self.snap.receiver_connected
+                            && self.snap.mouse_online
+                            && ms_since_last_mouse_input() < 30_000
+                        {
+                            Duration::from_millis(85)
+                        } else {
+                            Duration::from_millis(250)
+                        }
+                    }
                 }
             };
 
@@ -735,8 +783,8 @@ impl WorkerState {
     }
 
     fn refresh_all(&mut self, quiet: bool) {
-        self.last_dongle_poll = Instant::now();
-        self.last_dpi_poll = Instant::now();
+        self.last_dongle_poll = Some(Instant::now());
+        self.last_dpi_poll = Some(Instant::now());
         self.sync_devices();
         if self.dev.is_none() {
             self.emit_snapshot();
@@ -833,11 +881,12 @@ impl WorkerState {
         }
         self.check_low_battery_alert();
         self.sync_battery_dongle_led(true);
+        self.sync_dpi_dongle_led(true);
         self.emit_snapshot();
     }
 
     fn read_mouse_telemetry(&mut self, log: bool) {
-        self.last_battery_poll = Instant::now();
+        self.last_battery_poll = Some(Instant::now());
         if let Ok(r) = self.xfer(build_frame(OP_READ_BATTERY, 0, &[], None), 1, log) {
             let fw_pct = r[6].min(100);
             let charging = r[7] != 0;
@@ -853,6 +902,26 @@ impl WorkerState {
                 } else if was_charging {
                     // Preserve unplug moment so we compensate for surface-charge decay over ~60s
                     self.last_unplug_at = Some(Instant::now());
+                    // Auto-learn the exact termination voltage when the mouse IC finishes charging on USB-C
+                    // (the exact moment the physical mouse LED flips from solid red back to DPI color!).
+                    if self.snap.connection_kind == ConnectionKind::Wired
+                        && (4080..=4230).contains(&raw_mv)
+                    {
+                        let learned = match self.settings.learned_full_mv {
+                            Some(prev_mv) => ((prev_mv as u32 + raw_mv as u32) / 2) as u16,
+                            None => raw_mv,
+                        };
+                        self.settings.learned_full_mv = Some(learned);
+                        self.snap.learned_full_mv = Some(learned);
+                        save_app_settings(&self.settings);
+                        self.toast(
+                            format!(
+                                "Full charge detected (LED flipped to DPI color). Calibrated at {:.3} V.",
+                                learned as f32 / 1000.0
+                            ),
+                            false,
+                        );
+                    }
                 }
                 // Reset voltage smoothing immediately when plugging/unplugging USB-C
                 let prev = if self.last_charging_state == Some(charging) {
@@ -884,11 +953,12 @@ impl WorkerState {
                     None => raw_mv as f32,
                 };
                 self.smoothed_mv = Some(filtered_mv);
-                self.snap.battery_pct = Some(estimate_battery_pct_with_relaxation(
+                self.snap.battery_pct = Some(estimate_battery_pct_with_calibration(
                     fw_pct,
                     filtered_mv.round() as u16,
                     charging,
                     secs_since_unplug,
+                    self.settings.learned_full_mv,
                 ));
             } else {
                 self.snap.battery_settling = false;
@@ -1012,6 +1082,37 @@ impl WorkerState {
         }
     }
 
+    fn set_follow_dpi_flag(&mut self, enabled: bool) {
+        if self.snap.dongle_follow_dpi != enabled || self.settings.dongle_follow_dpi != enabled {
+            self.snap.dongle_follow_dpi = enabled;
+            self.settings.dongle_follow_dpi = enabled;
+            save_app_settings(&self.settings);
+        }
+    }
+
+    fn sync_dpi_dongle_led(&mut self, quiet: bool) {
+        if !self.snap.dongle_follow_dpi
+            || self.snap.dongle_battery_mode
+            || !self.snap.has_4k_dongle_present
+            || self.snap.charging
+            || self.snap.low_battery_alert_active
+            || self.active_effect.is_some()
+        {
+            return;
+        }
+        let Some(cfg) = self.snap.config.as_ref() else {
+            return;
+        };
+        let stage_rgb = cfg.dpi_stages[cfg.dpi_active.min(5) as usize].color;
+        let base_rgb = if stage_rgb == [0, 0, 0] {
+            FACTORY_WHITE_RGB
+        } else {
+            stage_rgb
+        };
+        let rgb = apply_perceptual_brightness(base_rgb, self.settings.dongle_follow_dpi_bright_pct);
+        self.apply_dongle_color(rgb, quiet, false);
+    }
+
     fn sync_battery_dongle_led(&mut self, quiet: bool) {
         if !self.snap.dongle_battery_mode
             || !self.snap.has_4k_dongle_present
@@ -1043,13 +1144,13 @@ impl WorkerState {
         {
             return;
         }
-        if self.last_dpi_poll.elapsed() < Duration::from_millis(1200) {
+        if self.last_dpi_poll.is_some_and(|t| t.elapsed() < Duration::from_millis(180)) {
             return;
         }
-        self.last_dpi_poll = Instant::now();
+        self.last_dpi_poll = Some(Instant::now());
 
         // Single 6-byte flash read covers polling rate (0x0000), DPI count (0x0002), and active DPI (0x0004)
-        // with zero extra RF packets or battery overhead.
+        // with fast ~180 ms response when FirmX is visible & active (paused when minimized or idle >= 60s).
         let Ok(rx) = self.xfer(
             build_frame(OP_READ_FLASH, ADDR_POLLING_RATE, &[], Some(6)),
             0,
@@ -1065,6 +1166,7 @@ impl WorkerState {
         };
 
         let mut changed = false;
+        let mut dpi_changed = false;
         let mut hz_changed_to: Option<u16> = None;
         if let Some(cfg) = self.snap.config.as_mut() {
             if let Some(hz) = polled_hz {
@@ -1083,14 +1185,20 @@ impl WorkerState {
             if let Some(idx) = polled_active {
                 if idx < cfg.dpi_count && cfg.dpi_active != idx {
                     cfg.dpi_active = idx;
+                    dpi_changed = true;
                     changed = true;
                 }
             }
         }
+        if dpi_changed {
+            self.sync_dpi_dongle_led(true);
+        }
         if let Some(hz) = hz_changed_to {
-            // Never let a stale Wired polling rate overwrite the saved 4K wireless profile
-            // while a profile restore retry is still pending.
-            if self.pending_profile_hz.is_none() {
+            // Never let a stale Wired/boot polling rate overwrite the saved 4K wireless profile
+            // while a profile restore retry or initial sync is still pending.
+            if self.pending_profile_hz.is_none()
+                && self.last_applied_conn == Some(self.snap.connection_kind)
+            {
                 match self.snap.connection_kind {
                     ConnectionKind::Dongle4K => self.settings.polling_hz_4k = Some(hz),
                     ConnectionKind::Dongle1K => self.settings.polling_hz_1k = hz.min(1000),
@@ -1110,8 +1218,8 @@ impl WorkerState {
         let was_online = self.snap.mouse_online;
 
         // Local PnP scan (zero wireless RF packets) stays responsive every 1.5s for USB-C hot-plug
-        if self.last_sync_scan.elapsed() >= Duration::from_millis(1500) {
-            self.last_sync_scan = Instant::now();
+        if self.last_sync_scan.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500)) {
+            self.last_sync_scan = Some(Instant::now());
             if self.sync_devices() {
                 self.refresh_all(true);
                 return;
@@ -1135,10 +1243,10 @@ impl WorkerState {
         } else {
             Duration::from_millis(8000)
         };
-        if self.last_dongle_poll.elapsed() < online_interval {
+        if self.last_dongle_poll.is_some_and(|t| t.elapsed() < online_interval) {
             return;
         }
-        self.last_dongle_poll = Instant::now();
+        self.last_dongle_poll = Some(Instant::now());
 
         match self.xfer(build_frame(OP_READ_ONLINE, 0, &[], None), 0, false) {
             Ok(r) => {
@@ -1200,7 +1308,7 @@ impl WorkerState {
                     .last_unplug_at
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(45));
                 let bat_interval = if self.snap.charging {
-                    Duration::from_secs(8)
+                    Duration::from_secs(6)
                 } else if settling {
                     Duration::from_secs(10)
                 } else if visible {
@@ -1220,7 +1328,7 @@ impl WorkerState {
                     if prev_idle < sleep_thr && self.snap.mouse_idle_secs >= sleep_thr {
                         self.emit_snapshot();
                     }
-                } else if now_online && self.last_battery_poll.elapsed() >= bat_interval {
+                } else if now_online && self.last_battery_poll.is_none_or(|t| t.elapsed() >= bat_interval) {
                     self.read_mouse_telemetry(false);
                     self.check_low_battery_alert();
                     self.sync_battery_dongle_led(true);
@@ -1515,7 +1623,7 @@ impl WorkerState {
                         self.active_effect = Some(eff);
                         self.snap.effect_running = true;
                         self.last_phase_advance = Instant::now();
-                        self.last_effect_done = Instant::now();
+                        self.last_effect_done = Some(Instant::now());
                     }
                 }
             }
@@ -1557,7 +1665,7 @@ impl WorkerState {
         self.set_paused_flag(false);
 
         let period = Duration::from_millis(eff.pace.interval_ms());
-        if self.last_effect_done.elapsed() < period {
+        if self.last_effect_done.is_some_and(|t| t.elapsed() < period) {
             return;
         }
         let dt = self.last_phase_advance.elapsed().as_secs_f32().min(eff.pace.cycle_secs());
@@ -1578,7 +1686,7 @@ impl WorkerState {
         );
         self.apply_dongle_color(rgb, true, false);
         // Pace the quiet gap *after* the ~85 ms write finishes instead of overlapping it
-        self.last_effect_done = Instant::now();
+        self.last_effect_done = Some(Instant::now());
     }
 
     fn handle_command(&mut self, cmd: UiCommand) {
@@ -1587,15 +1695,29 @@ impl WorkerState {
 
             UiCommand::SetDongleColor { rgb, quiet } => {
                 self.set_battery_mode_flag(false);
+                self.set_follow_dpi_flag(false);
                 self.apply_dongle_color(rgb, quiet, true);
             }
 
             UiCommand::PreviewDongleColor { rgb } => {
+                if !self.snap.has_4k_dongle_present {
+                    return;
+                }
                 self.apply_dongle_color(rgb, true, false);
             }
 
             UiCommand::ResumeDongleBatteryMode => {
                 self.sync_battery_dongle_led(true);
+            }
+
+            UiCommand::EnableDongleBatteryMode => {
+                let colors = self.settings.dongle_battery_colors;
+                let brightness_pct = self.settings.dongle_battery_brightness_pct;
+                self.handle_command(UiCommand::ApplyDongleBatteryMode {
+                    colors,
+                    brightness_pct,
+                    quiet: false,
+                });
             }
 
             UiCommand::ApplyDongleBatteryMode {
@@ -1613,9 +1735,11 @@ impl WorkerState {
                 self.snap.effect_running = false;
                 self.snap.effect_paused_by_input = false;
                 self.snap.dongle_battery_mode = true;
+                self.snap.dongle_follow_dpi = false;
                 self.snap.dongle_battery_colors = colors;
                 self.snap.dongle_battery_brightness_pct = brightness_pct.clamp(5, 100);
                 self.settings.dongle_battery_mode = true;
+                self.settings.dongle_follow_dpi = false;
                 self.settings.dongle_battery_colors = colors;
                 self.settings.dongle_battery_brightness_pct = self.snap.dongle_battery_brightness_pct;
                 save_app_settings(&self.settings);
@@ -1623,10 +1747,38 @@ impl WorkerState {
                 self.emit_snapshot();
             }
 
+            UiCommand::SetDongleFollowDpi {
+                enabled,
+                brightness_pct,
+            } => {
+                if enabled && !self.snap.has_4k_dongle_present {
+                    self.toast("Receiver light is only available on the 4K receiver.", false);
+                    return;
+                }
+                self.active_effect = None;
+                self.snap.effect_running = false;
+                self.snap.effect_paused_by_input = false;
+                self.snap.dongle_follow_dpi = enabled;
+                self.settings.dongle_follow_dpi = enabled;
+                if brightness_pct > 0 {
+                    self.settings.dongle_follow_dpi_bright_pct = brightness_pct.clamp(5, 100);
+                }
+                if enabled {
+                    self.snap.dongle_battery_mode = false;
+                    self.settings.dongle_battery_mode = false;
+                }
+                save_app_settings(&self.settings);
+                if enabled {
+                    self.sync_dpi_dongle_led(false);
+                }
+                self.emit_snapshot();
+            }
+
             UiCommand::RestoreDongleLed {
                 on,
                 rgb,
                 battery_mode,
+                follow_dpi,
                 battery_colors,
                 battery_brightness_pct,
             } => {
@@ -1636,14 +1788,19 @@ impl WorkerState {
                 self.active_effect = None;
                 self.snap.effect_running = false;
                 self.snap.dongle_battery_mode = battery_mode;
+                self.snap.dongle_follow_dpi = follow_dpi;
                 self.snap.dongle_battery_colors = battery_colors;
                 self.snap.dongle_battery_brightness_pct = battery_brightness_pct.clamp(5, 100);
                 self.settings.dongle_battery_mode = battery_mode;
+                self.settings.dongle_follow_dpi = follow_dpi;
                 self.settings.dongle_battery_colors = battery_colors;
                 self.settings.dongle_battery_brightness_pct = self.snap.dongle_battery_brightness_pct;
                 save_app_settings(&self.settings);
                 if battery_mode && on {
                     self.sync_battery_dongle_led(true);
+                    self.toast("Receiver light reverted.", false);
+                } else if follow_dpi && on {
+                    self.sync_dpi_dongle_led(true);
                     self.toast("Receiver light reverted.", false);
                 } else if on {
                     let target = if rgb == [0, 0, 0] { FACTORY_WHITE_RGB } else { rgb };
@@ -1679,6 +1836,9 @@ impl WorkerState {
                     if self.snap.dongle_battery_mode {
                         self.sync_battery_dongle_led(false);
                         self.emit_snapshot();
+                    } else if self.snap.dongle_follow_dpi {
+                        self.sync_dpi_dongle_led(false);
+                        self.emit_snapshot();
                     } else {
                         let rgb = self.last_nonzero_rgb;
                         let target = if rgb == [0, 0, 0] { FACTORY_WHITE_RGB } else { rgb };
@@ -1686,6 +1846,7 @@ impl WorkerState {
                     }
                 } else {
                     self.set_battery_mode_flag(false);
+                    self.set_follow_dpi_flag(false);
                     let payload = [0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0];
                     match self.xfer_dongle(build_frame(OP_SET_DONGLE_LED, 0, &payload, None), 1, true) {
                         Ok(_) => {
@@ -1711,6 +1872,7 @@ impl WorkerState {
                     return;
                 }
                 self.set_battery_mode_flag(false);
+                self.set_follow_dpi_flag(false);
                 let restarting_kind = self.active_effect.map(|e| e.kind) != Some(eff.kind);
                 self.active_effect = Some(eff);
                 self.snap.effect_running = true;
@@ -1720,7 +1882,7 @@ impl WorkerState {
                     self.effect_phase_secs = 0.0;
                 }
                 self.last_phase_advance = now;
-                self.last_effect_done = now - Duration::from_secs(60);
+                self.last_effect_done = None;
                 self.emit_snapshot();
                 self.tick_effect();
             }
@@ -1803,12 +1965,20 @@ impl WorkerState {
             },
 
             UiCommand::SetActiveDpi(idx) => {
+                let max_idx = self
+                    .snap
+                    .config
+                    .as_ref()
+                    .map(|c| c.dpi_count.clamp(1, 6) - 1)
+                    .unwrap_or(5);
+                let idx = idx.min(max_idx);
                 match self.write_flash(ADDR_DPI_ACTIVE, &val_pair(idx)) {
                     Ok(()) => {
-                        self.last_dpi_poll = Instant::now();
+                        self.last_dpi_poll = Some(Instant::now());
                         if let Some(cfg) = self.snap.config.as_mut() {
                             cfg.dpi_active = idx;
                         }
+                        self.sync_dpi_dongle_led(true);
                         self.emit_snapshot();
                         self.toast(format!("Switched to DPI Level {}.", idx + 1), false);
                     }
@@ -1866,7 +2036,7 @@ impl WorkerState {
                 })();
                 match res {
                     Ok(()) => {
-                        self.last_dpi_poll = Instant::now();
+                        self.last_dpi_poll = Some(Instant::now());
                         if led_mode == DpiLedMode::Flicker {
                             self.settings.dpi_unscaled_colors = Some(unscaled);
                             save_app_settings(&self.settings);
@@ -1879,6 +2049,7 @@ impl WorkerState {
                             cfg.dpi_active = active;
                             cfg.dpi_stages = stages;
                         }
+                        self.sync_dpi_dongle_led(true);
                         self.emit_snapshot();
                         if !quiet {
                             self.toast("DPI levels saved.", false);
@@ -2159,8 +2330,8 @@ impl WorkerState {
             "flash_backup": format_hex(&raw),
             "settings": self.snap.config,
         });
-        std::fs::write(&file, serde_json::to_string_pretty(&doc).unwrap())
-            .map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+        std::fs::write(&file, json).map_err(|e| e.to_string())?;
         Ok(file)
     }
 }
@@ -2297,10 +2468,18 @@ struct AppSettings {
     dpi_unscaled_colors: Option<[[u8; 3]; 6]>,
     #[serde(default)]
     dongle_battery_mode: bool,
+    #[serde(default)]
+    dongle_follow_dpi: bool,
+    #[serde(default = "default_bat_bright")]
+    dongle_follow_dpi_bright_pct: u8,
     #[serde(default = "default_bat_tier_colors")]
     dongle_battery_colors: [[u8; 3]; 3],
     #[serde(default = "default_bat_bright")]
     dongle_battery_brightness_pct: u8,
+    #[serde(default)]
+    learned_full_mv: Option<u16>,
+    #[serde(default)]
+    headset: crate::audio_dsp::HeadsetSettings,
 }
 
 impl Default for AppSettings {
@@ -2312,8 +2491,12 @@ impl Default for AppSettings {
             polling_hz_wired: 1000,
             dpi_unscaled_colors: None,
             dongle_battery_mode: false,
+            dongle_follow_dpi: false,
+            dongle_follow_dpi_bright_pct: 100,
             dongle_battery_colors: DEFAULT_BATTERY_TIER_COLORS,
             dongle_battery_brightness_pct: 100,
+            learned_full_mv: None,
+            headset: crate::audio_dsp::HeadsetSettings::default(),
         }
     }
 }
@@ -2354,32 +2537,33 @@ fn resolve_profile_polling_hz(
     prev_conn: Option<ConnectionKind>,
     current_hw_hz: u16,
 ) -> Option<(u16, Option<String>)> {
+    let first_or_switched = prev_conn != Some(conn);
     let switched = prev_conn.is_some() && prev_conn != Some(conn);
     match conn {
         ConnectionKind::Dongle4K => {
-            if switched {
-                let target = settings.polling_hz_4k.unwrap_or(current_hw_hz);
-                return Some((
-                    target,
-                    Some(format!("4K Wireless profile: {target} Hz")),
-                ));
+            if let Some(target) = settings.polling_hz_4k {
+                // Enforce saved 4K profile both on fresh PC boot/startup AND when unplugging USB-C!
+                if (first_or_switched && target != current_hw_hz) || switched {
+                    return Some((
+                        target,
+                        Some(format!("4K Wireless profile: {target} Hz")),
+                    ));
+                }
+                return None;
             }
-            if settings.polling_hz_4k.is_none() {
-                settings.polling_hz_4k = Some(current_hw_hz);
-                return Some((current_hw_hz, None));
-            }
-            None
+            settings.polling_hz_4k = Some(current_hw_hz);
+            Some((current_hw_hz, None))
         }
         ConnectionKind::Dongle1K => {
             let target = settings.polling_hz_1k.min(1000);
-            if switched || current_hw_hz > 1000 {
+            if (first_or_switched && target != current_hw_hz) || switched || current_hw_hz > 1000 {
                 return Some((target, Some(format!("1K Wireless profile: {target} Hz"))));
             }
             None
         }
         ConnectionKind::Wired => {
             let target = settings.polling_hz_wired.min(1000);
-            if switched || current_hw_hz > 1000 {
+            if (first_or_switched && target != current_hw_hz) || switched || current_hw_hz > 1000 {
                 return Some((target, Some(format!("Wired profile: {target} Hz"))));
             }
             None
@@ -2388,11 +2572,17 @@ fn resolve_profile_polling_hz(
     }
 }
 
+static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn settings_file_path() -> PathBuf {
     locate_project_dir().join("settings.json")
 }
 
-fn load_app_settings() -> AppSettings {
+pub(crate) fn crash_log_path() -> PathBuf {
+    locate_project_dir().join("crash.log")
+}
+
+fn load_app_settings_unlocked() -> AppSettings {
     let Ok(raw) = std::fs::read_to_string(settings_file_path()) else {
         return AppSettings::default();
     };
@@ -2404,11 +2594,41 @@ fn load_app_settings() -> AppSettings {
     };
     s.polling_hz_1k = s.polling_hz_1k.min(1000).max(125);
     s.polling_hz_wired = s.polling_hz_wired.min(1000).max(125);
+    s.headset.sanitize();
     s
 }
 
+fn load_app_settings() -> AppSettings {
+    let _g = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_app_settings_unlocked()
+}
+
 fn save_app_settings(settings: &AppSettings) {
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
+    let _g = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Preserve any latest headset settings written by the headset worker thread
+    let mut merged = settings.clone();
+    if let Ok(raw) = std::fs::read_to_string(settings_file_path()) {
+        if let Ok(disk) = serde_json::from_str::<AppSettings>(&raw) {
+            merged.headset = disk.headset;
+        }
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&merged) {
+        let _ = std::fs::write(settings_file_path(), json);
+    }
+}
+
+pub(crate) fn load_headset_settings() -> crate::audio_dsp::HeadsetSettings {
+    let _g = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_app_settings_unlocked().headset
+}
+
+pub(crate) fn save_headset_settings(hs: &crate::audio_dsp::HeadsetSettings) {
+    let _g = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut disk = load_app_settings_unlocked();
+    let mut clean = hs.clone();
+    clean.sanitize();
+    disk.headset = clean;
+    if let Ok(json) = serde_json::to_string_pretty(&disk) {
         let _ = std::fs::write(settings_file_path(), json);
     }
 }
@@ -2430,6 +2650,7 @@ fn locate_project_dir() -> PathBuf {
 fn open_external_url(url: &str) -> Result<(), String> {
     let allowed = url == AJAZZ_PORTAL_URL
         || url == GITHUB_REPO_URL
+        || url == "https://sourceforge.net/projects/equalizerapo/"
         || url.starts_with("https://github.com/robroid/FirmX/");
     if !allowed {
         return Err("Refused to open an unexpected URL.".to_string());
@@ -2476,6 +2697,29 @@ fn parse_semver(tag: &str) -> Option<(u32, u32, u32, Option<String>)> {
     Some((major, minor, patch, pre))
 }
 
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(pa), Some(pb)) => {
+                let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => pa.cmp(pb),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 fn is_newer_version(current: &str, latest: &str) -> bool {
     let (Some(cur), Some(lat)) = (parse_semver(current), parse_semver(latest)) else {
         return false;
@@ -2483,7 +2727,11 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
     match (cur.0, cur.1, cur.2).cmp(&(lat.0, lat.1, lat.2)) {
         std::cmp::Ordering::Less => true,
         std::cmp::Ordering::Greater => false,
-        std::cmp::Ordering::Equal => cur.3.is_some() && lat.3.is_none(),
+        std::cmp::Ordering::Equal => match (cur.3.as_deref(), lat.3.as_deref()) {
+            (Some(_), None) => true,
+            (None, Some(_)) | (None, None) => false,
+            (Some(a), Some(b)) => compare_prerelease(a, b) == std::cmp::Ordering::Less,
+        },
     }
 }
 
@@ -2775,26 +3023,50 @@ pub fn estimate_battery_pct(fw_pct: u8, mv: u16, charging: bool) -> u8 {
 /// Estimates battery percentage from cell voltage calibrated for an upgraded
 /// 2000 mAh 1S Li-ion/LiPo cell (low internal resistance: ~15-20 mV CC charge
 /// rise at ~0.18C tapering to ~8 mV in CV, and gentle ~12 mV post-unplug decay).
+#[cfg(test)]
 pub fn estimate_battery_pct_with_relaxation(
     fw_pct: u8,
     mv: u16,
     charging: bool,
     secs_since_unplug: Option<f32>,
 ) -> u8 {
+    estimate_battery_pct_with_calibration(fw_pct, mv, charging, secs_since_unplug, None)
+}
+
+pub fn estimate_battery_pct_with_calibration(
+    fw_pct: u8,
+    mv: u16,
+    charging: bool,
+    secs_since_unplug: Option<f32>,
+    learned_full_mv: Option<u16>,
+) -> u8 {
     if mv == 0 {
         return fw_pct.min(100);
     }
-    if fw_pct == 100 && ((charging && mv >= 4160) || (!charging && mv >= 4115)) {
+    // Scale upper curve end dynamically from auto-calibrated full-charge voltage (when learned on USB-C)
+    let full_mv = learned_full_mv
+        .map(|v| v.clamp(4115, 4220))
+        .unwrap_or(4155);
+    let full_shift = full_mv as i32 - 4155;
+
+    // While the AJ139 Pro charging IC asserts `charging == true`, the mouse LED stays solid red
+    // throughout CC & CV taper saturation (especially noticeable on an upgraded 2000 mAh cell).
+    // Never falsely report 100% until the hardware finishes CV termination and drops `charging`.
+    if !charging && fw_pct == 100 && mv >= (4115_i32 + full_shift / 2).clamp(4090, 4195) as u16 {
         return 100;
     }
 
-    let ocv_mv = if charging && fw_pct < 100 {
+    let ocv_mv = if charging {
+        // Real CC/CV terminal voltage rise: ~20 mV during CC (<=4050 mV), rising smoothly
+        // to ~55 mV at 4210 mV in CV taper where voltage sits high before SoC hits 100%.
         let offset = if mv <= 4050 {
             20.0
-        } else if mv >= 4180 {
-            8.0
+        } else if mv <= 4130 {
+            20.0 + ((mv - 4050) as f32 / 80.0) * 2.0
+        } else if mv >= 4210 {
+            55.0
         } else {
-            20.0 - ((mv - 4050) as f32 / 130.0) * 12.0
+            22.0 + ((mv - 4130) as f32 / 80.0) * 33.0
         };
         mv.saturating_sub(offset.round() as u16)
     } else if let Some(secs) = secs_since_unplug.filter(|&s| s < 35.0) {
@@ -2805,7 +3077,7 @@ pub fn estimate_battery_pct_with_relaxation(
         mv
     };
 
-    const CURVE: &[(u16, u8)] = &[
+    let curve: [(u16, u8); 14] = [
         (3350, 0),
         (3500, 5),
         (3600, 10),
@@ -2817,26 +3089,33 @@ pub fn estimate_battery_pct_with_relaxation(
         (3920, 70),
         (3985, 80),
         (4055, 90),
-        (4097, 95),
-        (4135, 99),
-        (4155, 100),
+        ((4097_i32 + full_shift / 3).clamp(4075, 4140) as u16, 95),
+        ((4135_i32 + (full_shift * 2) / 3).clamp(4100, 4195) as u16, 99),
+        (full_mv, 100),
     ];
 
-    if ocv_mv <= CURVE[0].0 {
-        return 0;
-    }
-    if ocv_mv >= CURVE[CURVE.len() - 1].0 {
-        return 100;
-    }
-    for w in CURVE.windows(2) {
-        let (v0, p0) = w[0];
-        let (v1, p1) = w[1];
-        if ocv_mv >= v0 && ocv_mv <= v1 {
-            let frac = (ocv_mv - v0) as f32 / (v1 - v0) as f32;
-            return (p0 as f32 + frac * (p1 - p0) as f32).round().clamp(0.0, 100.0) as u8;
+    let pct = if ocv_mv <= curve[0].0 {
+        0
+    } else if ocv_mv >= curve[curve.len() - 1].0 {
+        100
+    } else {
+        let mut out = fw_pct.min(100);
+        for w in curve.windows(2) {
+            let (v0, p0) = w[0];
+            let (v1, p1) = w[1];
+            if ocv_mv >= v0 && ocv_mv <= v1 {
+                let frac = (ocv_mv - v0) as f32 / (v1 - v0).max(1) as f32;
+                out = (p0 as f32 + frac * (p1 - p0) as f32).round().clamp(0.0, 100.0) as u8;
+                break;
+            }
         }
+        out
+    };
+    if charging {
+        pct.min(99)
+    } else {
+        pct
     }
-    fw_pct.min(100)
 }
 
 fn now_hms() -> String {
@@ -2856,9 +3135,11 @@ mod tests {
     fn voltage_battery_curve_is_smooth_and_monotonic() {
         // Observed live readings from user's upgraded 2000 mAh cell
         assert_eq!(estimate_battery_pct(95, 4097, false), 95);
-        assert_eq!(estimate_battery_pct(95, 4113, true), 95);
+        assert_eq!(estimate_battery_pct(95, 4113, true), 94);
         assert_eq!(estimate_battery_pct(100, 4135, false), 100);
-        assert_eq!(estimate_battery_pct(100, 4180, true), 100);
+        // Active CV charging keeps readout capped at 99% while the physical mouse LED is still red
+        assert_eq!(estimate_battery_pct(100, 4180, true), 99);
+        assert_eq!(estimate_battery_pct(100, 4210, true), 99);
         assert_eq!(estimate_battery_pct(20, 3690, false), 20);
         assert_eq!(estimate_battery_pct(95, 0, false), 95);
 
@@ -2926,6 +3207,9 @@ mod tests {
             2000,
         );
         assert_eq!(r4.unwrap().0, 1000);
+        // Fresh PC reboot (prev_conn = None) while mouse woke at 1000 Hz -> restores saved 2000 Hz!
+        let r5 = resolve_profile_polling_hz(&mut s, ConnectionKind::Dongle4K, None, 1000);
+        assert_eq!(r5.unwrap().0, 2000);
     }
 
     #[test]
@@ -2975,6 +3259,9 @@ mod tests {
         assert!(is_newer_version("v1.9.9", "v2.0.0"));
         assert!(is_newer_version("v1.1.0-beta.1", "v1.1.0"));
         assert!(!is_newer_version("v1.1.0", "v1.1.0-beta.1"));
+        assert!(is_newer_version("v1.1.0-alpha.1", "v1.1.0-beta.1"));
+        assert!(is_newer_version("v1.1.0-beta.2", "v1.1.0-beta.10"));
+        assert!(!is_newer_version("v1.1.0-beta.10", "v1.1.0-beta.2"));
     }
 
     #[test]

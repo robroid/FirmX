@@ -1,14 +1,18 @@
+[workspace]
+members = [".", "robx_dsp"]
+
 [package]
 name = "FirmX"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
-description = "FirmX multi-device Windows peripheral suite (currently supporting Ajazz AJ139 Pro 4K; planned: Fantech Studio Pro & Ajazz AK680 Max)"
+description = "FirmX multi-device Windows peripheral & RobX Audio suite (RobX / Rob3D, Ajazz AJ139 Pro 4K, Fantech Studio Pro WHG03P)"
 
 [[bin]]
 name = "FirmX"
 path = "src/main.rs"
 
 [dependencies]
+robx_dsp = { path = "robx_dsp" }
 eframe = { version = "0.31.1", default-features = false, features = [
     "default_fonts",
     "glow",
@@ -23,6 +27,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",

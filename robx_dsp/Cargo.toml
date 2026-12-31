@@ -1,0 +1,11 @@
+[package]
+name = "robx_dsp"
+version = "1.1.0"
+edition = "2021"
+description = "RobX Audio Engine (Rob3D Spatial + FX + Mic ENC & Voice Changer) native 64-bit VST2 DSP library"
+
+[lib]
+name = "robx_dsp"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]

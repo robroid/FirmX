@@ -38,6 +38,7 @@ Name: "autostart"; Description: "Start FirmX with Windows"; GroupDescription: "S
 
 [Files]
 Source: "target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "target\release\robx_dsp.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "fix_usb_disconnects.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "assets\app_icon.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 

@@ -48,12 +48,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetClassLongPtrW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, ASFW_ANY,
     GCLP_HBRBACKGROUND, GWLP_USERDATA, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, ICON_BIG,
-    ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETMOUSE,
-    SPI_GETMOUSESPEED, SPI_SETMOUSE, SPI_SETMOUSESPEED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_DESTROY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WM_SETICON, WM_TIMER, WNDCLASSW, WS_POPUP,
+    ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SPI_GETMOUSE, SPI_GETMOUSESPEED, SPI_SETMOUSE, SPI_SETMOUSESPEED, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -237,20 +237,154 @@ const WM_TRAY_UPDATE: u32 = WM_APP + 2;
 const WM_TRAY_EXIT: u32 = WM_APP + 3;
 const WM_TRAY_NOTIFY: u32 = WM_APP + 4;
 const WM_TRAY_SHOW: u32 = WM_APP + 5;
+const WM_ROBX_TRAY_CALLBACK: u32 = WM_APP + 6;
+const WM_ROBX_TRAY_UPDATE: u32 = WM_APP + 7;
+const WM_TRAY_HOTKEYS: u32 = WM_APP + 8;
 const TRAY_ANIM_TIMER_ID: usize = 1;
+const ROBX_TRAY_ANIM_TIMER_ID: usize = 2;
+
+const WM_HOTKEY_MSG: u32 = 0x0312;
+const HK_MIC_MUTE: i32 = 1;
+const HK_CYCLE_SURR: i32 = 2;
+const HK_TOGGLE_EQ: i32 = 3;
+const HK_OUT_MUTE: i32 = 4;
+const HK_TOGGLE_MASTER: i32 = 5;
+const HK_MOUSE_LED: i32 = 6;
+const HK_MOUSE_REFRESH: i32 = 7;
+const HK_VOL_UP: i32 = 8;
+const HK_VOL_DOWN: i32 = 9;
+const HK_SHOW_APP: i32 = 10;
+
+const NIIF_USER_ICON: u32 = 0x0000_0004;
+const NIIF_LARGE_ICON_FLAG: u32 = 0x0000_0020;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyConflict {
+    /// Two FirmX actions share the exact same shortcut.
+    Duplicate(String),
+    /// Known Windows 10/11 system-reserved combination.
+    Win11Reserved,
+    /// `RegisterHotKey` failed because another running app owns this combo.
+    TakenByApp,
+}
+
+extern "system" {
+    fn RegisterHotKey(hwnd: HWND, id: i32, fs_modifiers: u32, vk: u32) -> BOOL;
+    fn UnregisterHotKey(hwnd: HWND, id: i32) -> BOOL;
+    fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut core::ffi::c_void;
+    fn GetProcAddress(
+        h_module: *mut core::ffi::c_void,
+        lp_proc_name: *const u8,
+    ) -> *mut core::ffi::c_void;
+}
+
+/// Enables native Windows 10 (1903+) / Windows 11 dark-mode Win32 tray context menus
+/// via `uxtheme.dll` ordinals 135 (`SetPreferredAppMode`), 133 (`AllowDarkModeForWindow`),
+/// and 136 (`FlushMenuThemes`). Safely no-ops on older Windows builds.
+unsafe fn enable_dark_tray_menus(hwnd: HWND) {
+    let h_ux = LoadLibraryA(b"uxtheme.dll\0".as_ptr());
+    if h_ux.is_null() {
+        return;
+    }
+    let p_pref = GetProcAddress(h_ux, 135usize as *const u8);
+    if !p_pref.is_null() {
+        let set_preferred_app_mode: extern "system" fn(i32) -> i32 =
+            core::mem::transmute(p_pref);
+        // 2 = ForceDark so tray menus always match FirmX's obsidian aesthetic
+        set_preferred_app_mode(2);
+    }
+    if !hwnd.is_null() {
+        let p_allow = GetProcAddress(h_ux, 133usize as *const u8);
+        if !p_allow.is_null() {
+            let allow_dark_mode_for_window: extern "system" fn(HWND, i32) -> i32 =
+                core::mem::transmute(p_allow);
+            allow_dark_mode_for_window(hwnd, 1);
+        }
+    }
+    let p_flush = GetProcAddress(h_ux, 136usize as *const u8);
+    if !p_flush.is_null() {
+        let flush_menu_themes: extern "system" fn() = core::mem::transmute(p_flush);
+        flush_menu_themes();
+    }
+}
+
+unsafe fn set_win_hotkeys(
+    hwnd: HWND,
+    enabled: bool,
+    bindings: &std::collections::BTreeMap<String, crate::audio_dsp::HotkeyBinding>,
+) -> std::collections::BTreeMap<String, HotkeyConflict> {
+    for spec in crate::audio_dsp::HOTKEY_SPECS {
+        UnregisterHotKey(hwnd, spec.id);
+    }
+    let mut conflicts = std::collections::BTreeMap::new();
+    // Detect duplicates within FirmX itself regardless of enabled toggle
+    let mut seen: std::collections::HashMap<(u32, u32), (String, String)> =
+        std::collections::HashMap::new();
+    let mut dup_keys = std::collections::HashSet::new();
+    for spec in crate::audio_dsp::HOTKEY_SPECS {
+        let b = bindings.get(spec.key).copied().unwrap_or(spec.default);
+        let sig = (b.win32_mods(), b.vk);
+        if let Some((prev_key, prev_lbl)) = seen.get(&sig) {
+            dup_keys.insert(spec.key.to_string());
+            dup_keys.insert(prev_key.clone());
+            conflicts.insert(
+                spec.key.to_string(),
+                HotkeyConflict::Duplicate(prev_lbl.clone()),
+            );
+            conflicts
+                .entry(prev_key.clone())
+                .or_insert_with(|| HotkeyConflict::Duplicate(spec.label.to_string()));
+        } else {
+            seen.insert(sig, (spec.key.to_string(), spec.label.to_string()));
+        }
+    }
+    for spec in crate::audio_dsp::HOTKEY_SPECS {
+        let b = bindings.get(spec.key).copied().unwrap_or(spec.default);
+        if dup_keys.contains(spec.key) {
+            continue;
+        }
+        if b.is_win11_reserved() {
+            conflicts.insert(spec.key.to_string(), HotkeyConflict::Win11Reserved);
+            continue;
+        }
+        if enabled {
+            if RegisterHotKey(hwnd, spec.id, b.win32_mods(), b.vk) == 0 {
+                conflicts.insert(spec.key.to_string(), HotkeyConflict::TakenByApp);
+            }
+        }
+    }
+    conflicts
+}
 
 pub(crate) const ICON_HINT_LUT: [u8; 16] = [
     0x02, 0x0F, 0x66, 0x3E, 0x4F, 0x07, 0x74, 0x90, 0x08, 0x02, 0x03, 0xB8, 0x29, 0x7C, 0x83, 0x86,
 ];
 
-const IDM_OPEN: usize = 1001;
-const IDM_STATUS: usize = 1002;
 const IDM_HEADER: usize = 1003;
-const IDM_LED_ON: usize = 1012;
+const IDM_LED_SOLID: usize = 1012;
 const IDM_LED_OFF: usize = 1013;
+const IDM_LED_BATTERY: usize = 1014;
 const IDM_AUTOSTART: usize = 1018;
 const IDM_REFRESH: usize = 1020;
 const IDM_CHECK_UPDATES: usize = 1021;
+const IDM_MOUSE_OPEN: usize = 1023;
+const IDM_MOUSE_REFRESH: usize = 1024;
+const IDM_MOUSE_DPI_BASE: usize = 1300;
+const IDM_MOUSE_POLL_BASE: usize = 1320;
+const IDM_MOUSE_SEC_HDR: usize = 1340;
+const IDM_ROBX_OPEN: usize = 1101;
+const IDM_ROBX_MASTER: usize = 1102;
+const IDM_ROBX_EQ: usize = 1103;
+const IDM_ROBX_SURROUND: usize = 1104;
+const IDM_ROBX_MIXER: usize = 1105;
+const IDM_ROBX_MUTE: usize = 1106;
+const IDM_ROBX_ENG_ROBX: usize = 1107;
+const IDM_ROBX_ENG_BOOM: usize = 1108;
+const IDM_ROBX_MIC_MUTE: usize = 1109;
+const IDM_ROBX_SEC_HDR: usize = 1190;
+const IDM_ROBX_OUT_BASE: usize = 1201;
+const IDM_ROBX_SURR_BASE: usize = 1260;
+const IDM_ROBX_PROF_BASE: usize = 1400;
 const IDM_QUIT: usize = 1099;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -263,13 +397,65 @@ pub struct TrayView {
     pub charging: bool,
     pub battery_updating: bool,
     pub dongle_led_on: bool,
+    pub dongle_battery_mode: bool,
+    pub dongle_follow_dpi: bool,
+    pub dpi_active: u8,
+    /// `(label, is_active)` for each enabled DPI stage
+    pub dpi_stages: Vec<(String, bool)>,
+    pub polling_hz: u16,
+    pub supports_4k_polling: bool,
     pub low_battery_alert: bool,
+    pub headset_connected: bool,
+    pub headset_vol_pct: u8,
+    pub headset_muted: bool,
+    pub headset_battery_pct: Option<u8>,
+    pub headset_charging: bool,
+    pub headset_mode: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RobxTrayView {
+    pub apo_ready: bool,
+    pub has_output: bool,
+    pub master_enabled: bool,
+    pub engine_is_robx: bool,
+    pub eq_enabled: bool,
+    pub surround_label: String,
+    pub active_profile: String,
+    pub output_name: String,
+    pub vol_pct: u8,
+    pub muted: bool,
+    pub has_mic: bool,
+    pub mic_muted: bool,
+    pub is_auto_output: bool,
+    /// `(device_id, friendly_name, is_selected)`
+    pub output_devices: Vec<(String, String, bool)>,
+    /// `(profile_name, is_active)`
+    pub eq_profiles: Vec<(String, bool)>,
+}
+
+#[derive(Debug, Clone)]
 pub enum TrayAction {
     ShowWindow,
+    OpenMouse,
+    OpenRobX,
+    OpenRobXTab(u8),
     SetDongleLedOn(bool),
+    SetDongleModeFollowDpi,
+    SetDongleModeBattery,
+    SetMouseDpiStage(u8),
+    SetMousePollingHz(u16),
+    ToggleHeadsetMute,
+    AdjustRenderVolume(i8),
+    ToggleMicMute,
+    CycleSurroundMode,
+    SetSurroundModeIdx(u8),
+    ToggleRobxMaster,
+    ToggleRobxEq,
+    SelectDspEngine(bool),
+    SelectOutputDevice(Option<String>),
+    SelectEqProfile(String),
+    RefreshMouse,
     Refresh,
     CheckUpdates,
     Quit,
@@ -415,16 +601,21 @@ pub fn apply_dark_titlebar() -> bool {
             size_of::<u32>() as u32,
         );
         // Bind exact native mipmaps from embedded app_icon.ico resource #1 to eliminate taskbar blur
-        let hinst = GetModuleHandleW(null());
-        let sm_sz = GetSystemMetrics(SM_CXSMICON).clamp(16, 64);
-        let big_sz = GetSystemMetrics(SM_CXICON).clamp(24, 128);
-        let h_small = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, sm_sz, sm_sz, LR_DEFAULTCOLOR);
-        if !h_small.is_null() {
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, h_small as isize);
+        // Cache icon handles so repeated tray restores never leak USER/GDI resources.
+        static APP_WINDOW_ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+        let (h_small, h_big) = *APP_WINDOW_ICONS.get_or_init(|| {
+            let hinst = GetModuleHandleW(null());
+            let sm_sz = GetSystemMetrics(SM_CXSMICON).clamp(16, 64);
+            let big_sz = GetSystemMetrics(SM_CXICON).clamp(24, 128);
+            let sm = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, sm_sz, sm_sz, LR_DEFAULTCOLOR);
+            let bg = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, big_sz, big_sz, LR_DEFAULTCOLOR);
+            (sm as isize, bg as isize)
+        });
+        if h_small != 0 {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, h_small);
         }
-        let h_big = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, big_sz, big_sz, LR_DEFAULTCOLOR);
-        if !h_big.is_null() {
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, h_big as isize);
+        if h_big != 0 {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, h_big);
         }
     }
     true
@@ -546,7 +737,11 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
 struct SharedTray {
     hwnd: isize,
     view: TrayView,
+    robx_view: RobxTrayView,
     pending_notif: Option<(String, String, bool)>,
+    hotkeys_enabled: bool,
+    hotkey_bindings: std::collections::BTreeMap<String, crate::audio_dsp::HotkeyBinding>,
+    hotkey_conflicts: std::collections::BTreeMap<String, HotkeyConflict>,
 }
 
 #[derive(Clone)]
@@ -562,7 +757,11 @@ impl TrayHandle {
         let shared = Arc::new(Mutex::new(SharedTray {
             hwnd: 0,
             view: TrayView::default(),
+            robx_view: RobxTrayView::default(),
             pending_notif: None,
+            hotkeys_enabled: true,
+            hotkey_bindings: crate::audio_dsp::default_hotkey_bindings(),
+            hotkey_conflicts: std::collections::BTreeMap::new(),
         }));
         let thread_shared = Arc::clone(&shared);
 
@@ -573,9 +772,63 @@ impl TrayHandle {
         Self { shared }
     }
 
+    pub fn update_mouse(&self, update_fn: impl FnOnce(&mut TrayView)) {
+        let hwnd = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.view.clone();
+            update_fn(&mut guard.view);
+            if guard.view == prev {
+                return;
+            }
+            guard.hwnd
+        };
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_TRAY_UPDATE, 0, 0);
+            }
+        }
+    }
+
+    pub fn update_headset(
+        &self,
+        connected: bool,
+        vol_pct: u8,
+        muted: bool,
+        battery_pct: Option<u8>,
+        charging: bool,
+        mode: &str,
+    ) {
+        let mode_s = mode.to_string();
+        self.update_mouse(|v| {
+            v.headset_connected = connected;
+            v.headset_vol_pct = vol_pct;
+            v.headset_muted = muted;
+            v.headset_battery_pct = battery_pct;
+            v.headset_charging = charging;
+            v.headset_mode = mode_s;
+        });
+    }
+
+    pub fn update_robx(&self, robx: RobxTrayView) {
+        let hwnd = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.robx_view == robx {
+                return;
+            }
+            guard.robx_view = robx;
+            guard.hwnd
+        };
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_ROBX_TRAY_UPDATE, 0, 0);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn update(&self, view: TrayView) {
         let hwnd = {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.view == view {
                 return;
             }
@@ -597,9 +850,35 @@ impl TrayHandle {
         self.push_notification(title, body, false);
     }
 
+    pub fn set_hotkey_bindings(
+        &self,
+        enabled: bool,
+        bindings: std::collections::BTreeMap<String, crate::audio_dsp::HotkeyBinding>,
+    ) {
+        let hwnd = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.hotkeys_enabled = enabled;
+            guard.hotkey_bindings = bindings;
+            guard.hwnd
+        };
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_TRAY_HOTKEYS, enabled as usize, 0);
+            }
+        }
+    }
+
+    pub fn hotkey_conflicts(&self) -> std::collections::BTreeMap<String, HotkeyConflict> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hotkey_conflicts
+            .clone()
+    }
+
     fn push_notification(&self, title: impl Into<String>, body: impl Into<String>, warning: bool) {
         let hwnd = {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.pending_notif = Some((title.into(), body.into(), warning));
             guard.hwnd
         };
@@ -611,13 +890,13 @@ impl TrayHandle {
     }
 
     pub fn destroy(&self) {
-        let hwnd = self.shared.lock().unwrap().hwnd;
+        let hwnd = self.shared.lock().unwrap_or_else(|e| e.into_inner()).hwnd;
         if hwnd != 0 {
             unsafe {
                 PostMessageW(hwnd as HWND, WM_TRAY_EXIT, 0, 0);
             }
             for _ in 0..20 {
-                if self.shared.lock().unwrap().hwnd == 0 {
+                if self.shared.lock().unwrap_or_else(|e| e.into_inner()).hwnd == 0 {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -630,11 +909,27 @@ struct WindowCtx {
     shared: Arc<Mutex<SharedTray>>,
     on_action: Box<dyn Fn(TrayAction) + Send>,
     current_icon: HICON,
+    robx_icon: HICON,
+    firmx_icon: HICON,
     taskbar_created_msg: u32,
     anim_origin: Instant,
     timer_interval_ms: u32,
+    robx_timer_interval_ms: u32,
     prev_view: TrayView,
     burst_until: Option<Instant>,
+}
+
+fn desired_robx_timer_ms(rv: &RobxTrayView) -> u32 {
+    if rv.muted {
+        0
+    } else if rv.apo_ready && rv.master_enabled {
+        // 45 ms (~22 fps) renders silky-smooth Option A bar glide at <0.07% CPU
+        45
+    } else if !rv.apo_ready {
+        95
+    } else {
+        0
+    }
 }
 
 fn desired_timer_ms(v: &TrayView, burst_active: bool) -> u32 {
@@ -687,7 +982,12 @@ impl WindowCtx {
     }
 
     fn apply_icon(&mut self, hwnd: HWND, add: bool) {
-        let view = self.shared.lock().unwrap().view.clone();
+        let view = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .view
+            .clone();
         let now = Instant::now();
         let woke_up = !self.prev_view.mouse_online && view.mouse_online && view.receiver_connected;
         let unplugged = self.prev_view.charging && !view.charging && view.mouse_online;
@@ -713,6 +1013,9 @@ impl WindowCtx {
 
         let phase_secs = self.anim_origin.elapsed().as_secs_f32();
         let new_icon = render_battery_icon(&view, phase_secs, burst_t);
+        if new_icon.is_null() {
+            return;
+        }
         let nid = self.build_nid(hwnd, &view, new_icon);
         unsafe {
             Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
@@ -723,12 +1026,75 @@ impl WindowCtx {
         self.current_icon = new_icon;
     }
 
+    fn build_robx_nid(&self, hwnd: HWND, rv: &RobxTrayView, icon: HICON) -> NOTIFYICONDATAW {
+        let mut nid: NOTIFYICONDATAW = zeroed_nid();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 2;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_ROBX_TRAY_CALLBACK;
+        nid.hIcon = icon;
+
+        let tip = format_robx_tooltip(rv);
+        let tip_w: Vec<u16> = tip.encode_utf16().take(nid.szTip.len() - 1).collect();
+        nid.szTip[..tip_w.len()].copy_from_slice(&tip_w);
+        nid.szTip[tip_w.len()] = 0;
+        nid
+    }
+
+    fn sync_robx_anim_timer(&mut self, hwnd: HWND, interval_ms: u32) {
+        if self.robx_timer_interval_ms == interval_ms {
+            return;
+        }
+        unsafe {
+            if interval_ms == 0 {
+                if self.robx_timer_interval_ms != 0 {
+                    KillTimer(hwnd, ROBX_TRAY_ANIM_TIMER_ID);
+                }
+            } else {
+                SetTimer(hwnd, ROBX_TRAY_ANIM_TIMER_ID, interval_ms, None);
+            }
+        }
+        self.robx_timer_interval_ms = interval_ms;
+    }
+
+    fn apply_robx_icon(&mut self, hwnd: HWND, add: bool) {
+        let rv = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .robx_view
+            .clone();
+        let want_ms = desired_robx_timer_ms(&rv);
+        self.sync_robx_anim_timer(hwnd, want_ms);
+
+        let phase_secs = self.anim_origin.elapsed().as_secs_f32();
+        let new_icon = render_robx_icon(&rv, phase_secs);
+        if new_icon.is_null() {
+            return;
+        }
+        let nid = self.build_robx_nid(hwnd, &rv, new_icon);
+        unsafe {
+            Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
+            if !self.robx_icon.is_null() {
+                DestroyIcon(self.robx_icon);
+            }
+        }
+        self.robx_icon = new_icon;
+    }
+
     fn remove_icon(&mut self, hwnd: HWND) {
         if self.timer_interval_ms != 0 {
             unsafe {
                 KillTimer(hwnd, TRAY_ANIM_TIMER_ID);
             }
             self.timer_interval_ms = 0;
+        }
+        if self.robx_timer_interval_ms != 0 {
+            unsafe {
+                KillTimer(hwnd, ROBX_TRAY_ANIM_TIMER_ID);
+            }
+            self.robx_timer_interval_ms = 0;
         }
         let mut nid = zeroed_nid();
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -741,19 +1107,45 @@ impl WindowCtx {
                 self.current_icon = null_mut();
             }
         }
+        let mut nid2 = zeroed_nid();
+        nid2.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid2.hWnd = hwnd;
+        nid2.uID = 2;
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &nid2);
+            if !self.robx_icon.is_null() {
+                DestroyIcon(self.robx_icon);
+                self.robx_icon = null_mut();
+            }
+            if !self.firmx_icon.is_null() {
+                DestroyIcon(self.firmx_icon);
+                self.firmx_icon = null_mut();
+            }
+        }
     }
 
     fn show_notification(&mut self, hwnd: HWND) {
-        let notif = self.shared.lock().unwrap().pending_notif.take();
+        let notif = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_notif
+            .take();
         let Some((title, body, is_warning)) = notif else {
             return;
         };
         let mut nid = zeroed_nid();
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
-        nid.uID = 1;
+        // Route info/update notifications via main RobX icon (uID = 2); keep warnings on mouse icon (uID = 1)
+        nid.uID = if is_warning { 1 } else { 2 };
         nid.uFlags = NIF_INFO;
-        nid.dwInfoFlags = if is_warning { NIIF_WARNING } else { NIIF_INFO };
+        if !self.firmx_icon.is_null() {
+            nid.dwInfoFlags = NIIF_USER_ICON | NIIF_LARGE_ICON_FLAG;
+            nid.hBalloonIcon = self.firmx_icon;
+        } else {
+            nid.dwInfoFlags = if is_warning { NIIF_WARNING } else { NIIF_INFO };
+        }
         let tw: Vec<u16> = title.encode_utf16().take(nid.szInfoTitle.len() - 1).collect();
         nid.szInfoTitle[..tw.len()].copy_from_slice(&tw);
         nid.szInfoTitle[tw.len()] = 0;
@@ -766,71 +1158,150 @@ impl WindowCtx {
     }
 
     fn show_context_menu(&self, hwnd: HWND) {
-        let view = self.shared.lock().unwrap().view.clone();
-        let autostart_on = is_autostart_enabled();
+        // Side Tray Icon: Option C Grouped Sections for AJ139 Pro 4K
+        let view = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .view
+            .clone();
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
             }
 
-            // Brand header + live device summary
-            let hdr_lbl = wide(&format!("FirmX  {APP_VERSION}"));
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_HEADER, hdr_lbl.as_ptr());
-            let status_lbl = wide(&format_menu_status(&view));
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, status_lbl.as_ptr());
+            // Top default bold item
+            let open_lbl = wide("Open Mouse Settings");
+            AppendMenuW(menu, MF_STRING, IDM_MOUSE_OPEN, open_lbl.as_ptr());
+            SetMenuDefaultItem(menu, IDM_MOUSE_OPEN as u32, FALSE as u32);
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
-            // Primary actions
-            let open_lbl = wide("Open FirmX");
-            AppendMenuW(menu, MF_STRING, IDM_OPEN, open_lbl.as_ptr());
-            SetMenuDefaultItem(menu, IDM_OPEN as u32, FALSE as u32);
-            let ref_lbl = wide("Refresh Device");
-            AppendMenuW(menu, MF_STRING, IDM_REFRESH, ref_lbl.as_ptr());
-            let upd_lbl = wide("Check for Updates");
-            AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, upd_lbl.as_ptr());
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-
-            // 4K Receiver Light quick toggles
-            let light_flag = |want_on: bool| {
-                let mut f = MF_STRING
-                    | if view.has_receiver_led && view.dongle_led_on == want_on {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    };
-                if !view.receiver_connected || !view.has_receiver_led {
-                    f |= MF_GRAYED;
-                }
-                f
-            };
-            if view.has_receiver_led {
-                let on_lbl = wide("Receiver Light: On");
-                let off_lbl = wide("Receiver Light: Off");
-                AppendMenuW(menu, light_flag(true), IDM_LED_ON, on_lbl.as_ptr());
-                AppendMenuW(menu, light_flag(false), IDM_LED_OFF, off_lbl.as_ptr());
+            // Section: AJ139 PRO 4K · Battery % · Voltage
+            let hdr_txt = if !view.receiver_connected {
+                "AJ139 PRO 4K · Offline".to_string()
             } else {
-                let na_lbl = wide("Receiver Light: Unavailable");
-                AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_LED_ON, na_lbl.as_ptr());
+                let mut parts = vec!["AJ139 PRO 4K".to_string()];
+                if let Some(p) = view.battery_pct {
+                    if view.charging {
+                        parts.push(format!("{p}% (Charging)"));
+                    } else {
+                        parts.push(format!("{p}%"));
+                    }
+                }
+                if let Some(mv) = view.battery_mv.filter(|&v| v > 0) {
+                    parts.push(format!("{:.3} V", mv as f32 / 1000.0));
+                }
+                parts.join(" · ")
+            };
+            let hdr_w = wide(&hdr_txt);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_HEADER, hdr_w.as_ptr());
+
+            // DPI Stage submenu
+            if !view.dpi_stages.is_empty() {
+                let dpi_sub = CreatePopupMenu();
+                if !dpi_sub.is_null() {
+                    let mut active_lbl = format!("Stage {}", view.dpi_active + 1);
+                    for (idx, (lbl, is_act)) in view.dpi_stages.iter().take(6).enumerate() {
+                        if *is_act {
+                            active_lbl = lbl.clone();
+                        }
+                        let w = wide(lbl);
+                        AppendMenuW(
+                            dpi_sub,
+                            MF_STRING
+                                | if *is_act { MF_CHECKED } else { MF_UNCHECKED }
+                                | if !view.mouse_online { MF_GRAYED } else { 0 },
+                            IDM_MOUSE_DPI_BASE + idx,
+                            w.as_ptr(),
+                        );
+                    }
+                    let dpi_hdr = wide(&format!("DPI Stage ({active_lbl})"));
+                    AppendMenuW(menu, MF_POPUP, dpi_sub as usize, dpi_hdr.as_ptr());
+                }
+            }
+
+            // Polling Rate submenu
+            let poll_rates: &[u16] = if view.supports_4k_polling {
+                &[125, 250, 500, 1000, 2000, 4000]
+            } else {
+                &[125, 250, 500, 1000]
+            };
+            let poll_sub = CreatePopupMenu();
+            if !poll_sub.is_null() {
+                for (idx, &hz) in poll_rates.iter().enumerate() {
+                    let w = wide(&format!("{hz} Hz"));
+                    AppendMenuW(
+                        poll_sub,
+                        MF_STRING
+                            | if view.polling_hz == hz {
+                                MF_CHECKED
+                            } else {
+                                MF_UNCHECKED
+                            }
+                            | if !view.mouse_online || view.charging {
+                                MF_GRAYED
+                            } else {
+                                0
+                            },
+                        IDM_MOUSE_POLL_BASE + idx,
+                        w.as_ptr(),
+                    );
+                }
+                let poll_hdr_txt = if view.polling_hz > 0 {
+                    format!("Polling Rate ({} Hz)", view.polling_hz)
+                } else {
+                    "Polling Rate".to_string()
+                };
+                let poll_hdr = wide(&poll_hdr_txt);
+                AppendMenuW(menu, MF_POPUP, poll_sub as usize, poll_hdr.as_ptr());
             }
 
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
-            // Startup toggle right inside the tray menu
-            let auto_lbl = wide("Start with Windows");
-            AppendMenuW(
-                menu,
-                MF_STRING | if autostart_on { MF_CHECKED } else { MF_UNCHECKED },
-                IDM_AUTOSTART,
-                auto_lbl.as_ptr(),
-            );
+            // Section: 4K RECEIVER LIGHT
+            let sec_rx = wide("4K RECEIVER LIGHT");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MOUSE_SEC_HDR, sec_rx.as_ptr());
+            let rx_ok = view.receiver_connected && view.has_receiver_led && !view.charging;
+            if view.has_receiver_led {
+                let dis = if rx_ok { 0 } else { MF_GRAYED };
+                let solid_chk = if rx_ok
+                    && view.dongle_led_on
+                    && !view.dongle_battery_mode
+                    && view.dongle_follow_dpi
+                {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+                let bat_chk = if rx_ok && view.dongle_battery_mode {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+                let off_chk = if rx_ok && !view.dongle_led_on && !view.dongle_battery_mode {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+                let solid_w = wide("Solid Mode");
+                let bat_w = wide("Battery Mode");
+                let off_w = wide("Off");
+                AppendMenuW(menu, MF_STRING | solid_chk | dis, IDM_LED_SOLID, solid_w.as_ptr());
+                AppendMenuW(menu, MF_STRING | bat_chk | dis, IDM_LED_BATTERY, bat_w.as_ptr());
+                AppendMenuW(menu, MF_STRING | off_chk | dis, IDM_LED_OFF, off_w.as_ptr());
+            } else {
+                let na_lbl = wide("Unavailable");
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_LED_SOLID, na_lbl.as_ptr());
+            }
 
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            let quit_lbl = wide("Quit FirmX");
-            AppendMenuW(menu, MF_STRING, IDM_QUIT, quit_lbl.as_ptr());
+            let ref_lbl = wide("Refresh Mouse");
+            AppendMenuW(menu, MF_STRING, IDM_MOUSE_REFRESH, ref_lbl.as_ptr());
 
             let mut pt: POINT = zeroed();
             GetCursorPos(&mut pt);
+            enable_dark_tray_menus(hwnd);
             SetForegroundWindow(hwnd);
             let chosen = TrackPopupMenu(
                 menu,
@@ -845,16 +1316,276 @@ impl WindowCtx {
             DestroyMenu(menu);
 
             match chosen {
-                IDM_OPEN => (self.on_action)(TrayAction::ShowWindow),
-                IDM_LED_ON => (self.on_action)(TrayAction::SetDongleLedOn(true)),
+                IDM_MOUSE_OPEN => (self.on_action)(TrayAction::OpenMouse),
+                IDM_MOUSE_REFRESH => (self.on_action)(TrayAction::RefreshMouse),
+                IDM_LED_SOLID => (self.on_action)(TrayAction::SetDongleModeFollowDpi),
+                IDM_LED_BATTERY => (self.on_action)(TrayAction::SetDongleModeBattery),
                 IDM_LED_OFF => (self.on_action)(TrayAction::SetDongleLedOn(false)),
+                id if id >= IDM_MOUSE_DPI_BASE && id < IDM_MOUSE_DPI_BASE + 8 => {
+                    let idx = (id - IDM_MOUSE_DPI_BASE) as u8;
+                    (self.on_action)(TrayAction::SetMouseDpiStage(idx));
+                }
+                id if id >= IDM_MOUSE_POLL_BASE && id < IDM_MOUSE_POLL_BASE + 8 => {
+                    let idx = id - IDM_MOUSE_POLL_BASE;
+                    if let Some(&hz) = poll_rates.get(idx) {
+                        (self.on_action)(TrayAction::SetMousePollingHz(hz));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn show_robx_context_menu(&self, hwnd: HWND) {
+        // Main Tray Icon: RobX Audio Engine + global FirmX lifecycle items
+        let rv = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .robx_view
+            .clone();
+        let autostart_on = is_autostart_enabled();
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+
+            // Top default bold item: Open FirmX <version>
+            let open_lbl = wide(&format!("Open FirmX {APP_VERSION}"));
+            AppendMenuW(menu, MF_STRING, IDM_ROBX_OPEN, open_lbl.as_ptr());
+            SetMenuDefaultItem(menu, IDM_ROBX_OPEN as u32, FALSE as u32);
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+            // Section: PLAYBACK OUTPUT (inline devices; active row shows Vol/Muted inline)
+            let sec_out = wide("PLAYBACK OUTPUT");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_ROBX_SEC_HDR, sec_out.as_ptr());
+            if !rv.output_devices.is_empty() {
+                for (idx, (_, name, sel)) in rv.output_devices.iter().take(24).enumerate() {
+                    let row_txt = if *sel && rv.has_output {
+                        if rv.muted {
+                            format!("{name} · Muted")
+                        } else {
+                            format!("{name} · Vol {}", rv.vol_pct)
+                        }
+                    } else {
+                        name.clone()
+                    };
+                    let w = wide(&row_txt);
+                    AppendMenuW(
+                        menu,
+                        MF_STRING | if *sel { MF_CHECKED } else { MF_UNCHECKED },
+                        IDM_ROBX_OUT_BASE + idx,
+                        w.as_ptr(),
+                    );
+                }
+            } else {
+                let none_w = wide("No playback devices");
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_ROBX_SEC_HDR + 1, none_w.as_ptr());
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+            // Section: ROBX AUDIO
+            let sec_robx = wide("ROBX AUDIO");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_ROBX_SEC_HDR + 2, sec_robx.as_ptr());
+            let master_lbl = wide(if rv.master_enabled && rv.apo_ready {
+                "RobX Enabled"
+            } else {
+                "RobX Disabled"
+            });
+            let master_flags = MF_STRING
+                | if rv.master_enabled && rv.apo_ready {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                }
+                | if !rv.apo_ready { MF_GRAYED } else { 0 };
+            AppendMenuW(menu, master_flags, IDM_ROBX_MASTER, master_lbl.as_ptr());
+
+            let eq_lbl_txt = if rv.active_profile.is_empty() {
+                "Equalizer".to_string()
+            } else {
+                format!("Equalizer ({})", rv.active_profile)
+            };
+            let eq_lbl = wide(&eq_lbl_txt);
+            let eq_flags = MF_STRING
+                | if rv.eq_enabled && rv.apo_ready {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                }
+                | if !rv.apo_ready { MF_GRAYED } else { 0 };
+            AppendMenuW(menu, eq_flags, IDM_ROBX_EQ, eq_lbl.as_ptr());
+
+            // Rob3D submenu (Studio 2.0 / Tactical 7.1 / Nearfield 7.1 / Cinema 7.1)
+            let surr_sub = CreatePopupMenu();
+            if !surr_sub.is_null() {
+                for (idx, mode) in crate::audio_dsp::SurroundMode::ALL.iter().enumerate() {
+                    let lbl = mode.short_label();
+                    let active = rv.surround_label.eq_ignore_ascii_case(lbl)
+                        || (idx == 0 && (rv.surround_label.is_empty() || rv.surround_label == "Off"));
+                    let w = wide(lbl);
+                    AppendMenuW(
+                        surr_sub,
+                        MF_STRING
+                            | if active { MF_CHECKED } else { MF_UNCHECKED }
+                            | if !rv.apo_ready { MF_GRAYED } else { 0 },
+                        IDM_ROBX_SURR_BASE + idx,
+                        w.as_ptr(),
+                    );
+                }
+                let surr_disp = if rv.surround_label.is_empty() || rv.surround_label == "Off" {
+                    "Studio 2.0"
+                } else {
+                    rv.surround_label.as_str()
+                };
+                let surr_hdr = wide(&format!("Rob3D: {surr_disp}"));
+                AppendMenuW(menu, MF_POPUP, surr_sub as usize, surr_hdr.as_ptr());
+            }
+
+            // EQ Profile submenu
+            if !rv.eq_profiles.is_empty() {
+                let prof_sub = CreatePopupMenu();
+                if !prof_sub.is_null() {
+                    for (idx, (name, active)) in rv.eq_profiles.iter().take(32).enumerate() {
+                        let w = wide(name);
+                        AppendMenuW(
+                            prof_sub,
+                            MF_STRING | if *active { MF_CHECKED } else { MF_UNCHECKED },
+                            IDM_ROBX_PROF_BASE + idx,
+                            w.as_ptr(),
+                        );
+                    }
+                    let prof_hdr = wide("EQ Profile");
+                    AppendMenuW(menu, MF_POPUP, prof_sub as usize, prof_hdr.as_ptr());
+                }
+            }
+
+            // DSP Engine submenu
+            let eng_sub = CreatePopupMenu();
+            if !eng_sub.is_null() {
+                let robx_w = wide("RobX Engine (HD Studio FX)");
+                AppendMenuW(
+                    eng_sub,
+                    MF_STRING
+                        | if rv.engine_is_robx { MF_CHECKED } else { MF_UNCHECKED }
+                        | if !rv.apo_ready { MF_GRAYED } else { 0 },
+                    IDM_ROBX_ENG_ROBX,
+                    robx_w.as_ptr(),
+                );
+                let boom_w = wide("Boom3D Engine (Classic FX)");
+                AppendMenuW(
+                    eng_sub,
+                    MF_STRING
+                        | if !rv.engine_is_robx { MF_CHECKED } else { MF_UNCHECKED }
+                        | if !rv.apo_ready { MF_GRAYED } else { 0 },
+                    IDM_ROBX_ENG_BOOM,
+                    boom_w.as_ptr(),
+                );
+                let eng_hdr = wide(if rv.engine_is_robx {
+                    "DSP Engine (RobX)"
+                } else {
+                    "DSP Engine (Boom3D)"
+                });
+                AppendMenuW(menu, MF_POPUP, eng_sub as usize, eng_hdr.as_ptr());
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+            // Dedicated section: App Volume Mixer -> Mute Output -> Mute Mic
+            let mixer_lbl = wide("App Volume Mixer");
+            AppendMenuW(menu, MF_STRING, IDM_ROBX_MIXER, mixer_lbl.as_ptr());
+            let mute_lbl = if rv.muted {
+                wide("Unmute Output")
+            } else {
+                wide("Mute Output")
+            };
+            AppendMenuW(
+                menu,
+                MF_STRING | if !rv.has_output { MF_GRAYED } else { 0 },
+                IDM_ROBX_MUTE,
+                mute_lbl.as_ptr(),
+            );
+            let mic_mute_lbl = if rv.mic_muted {
+                wide("Unmute Mic")
+            } else {
+                wide("Mute Mic")
+            };
+            AppendMenuW(
+                menu,
+                MF_STRING | if !rv.has_mic { MF_GRAYED } else { 0 },
+                IDM_ROBX_MIC_MUTE,
+                mic_mute_lbl.as_ptr(),
+            );
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+            // Section: APP
+            let sec_app = wide("APP");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_ROBX_SEC_HDR + 3, sec_app.as_ptr());
+            let auto_lbl = wide("Start with Windows");
+            AppendMenuW(
+                menu,
+                MF_STRING | if autostart_on { MF_CHECKED } else { MF_UNCHECKED },
+                IDM_AUTOSTART,
+                auto_lbl.as_ptr(),
+            );
+            let upd_lbl = wide("Check for Updates");
+            AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, upd_lbl.as_ptr());
+            let ref_lbl = wide("Refresh Devices");
+            AppendMenuW(menu, MF_STRING, IDM_REFRESH, ref_lbl.as_ptr());
+
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let quit_lbl = wide("Quit FirmX");
+            AppendMenuW(menu, MF_STRING, IDM_QUIT, quit_lbl.as_ptr());
+
+            let mut pt: POINT = zeroed();
+            GetCursorPos(&mut pt);
+            enable_dark_tray_menus(hwnd);
+            SetForegroundWindow(hwnd);
+            let chosen = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                null(),
+            ) as usize;
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+
+            match chosen {
+                IDM_ROBX_OPEN => (self.on_action)(TrayAction::OpenRobX),
+                IDM_ROBX_MASTER => (self.on_action)(TrayAction::ToggleRobxMaster),
+                IDM_ROBX_EQ => (self.on_action)(TrayAction::ToggleRobxEq),
+                IDM_ROBX_SURROUND => (self.on_action)(TrayAction::CycleSurroundMode),
+                IDM_ROBX_MIXER => (self.on_action)(TrayAction::OpenRobXTab(3)),
+                IDM_ROBX_MUTE => (self.on_action)(TrayAction::ToggleHeadsetMute),
+                IDM_ROBX_MIC_MUTE => (self.on_action)(TrayAction::ToggleMicMute),
+                IDM_ROBX_ENG_ROBX => (self.on_action)(TrayAction::SelectDspEngine(true)),
+                IDM_ROBX_ENG_BOOM => (self.on_action)(TrayAction::SelectDspEngine(false)),
                 IDM_AUTOSTART => {
                     let _ = set_autostart_enabled(!autostart_on);
                     AUTOSTART_DIRTY.store(true, Ordering::Relaxed);
                 }
-                IDM_REFRESH => (self.on_action)(TrayAction::Refresh),
                 IDM_CHECK_UPDATES => (self.on_action)(TrayAction::CheckUpdates),
+                IDM_REFRESH => (self.on_action)(TrayAction::Refresh),
                 IDM_QUIT => (self.on_action)(TrayAction::Quit),
+                id if id >= IDM_ROBX_SURR_BASE && id < IDM_ROBX_SURR_BASE + 8 => {
+                    let idx = (id - IDM_ROBX_SURR_BASE) as u8;
+                    (self.on_action)(TrayAction::SetSurroundModeIdx(idx));
+                }
+                id if id >= IDM_ROBX_OUT_BASE && id < IDM_ROBX_OUT_BASE + 24 => {
+                    let idx = id - IDM_ROBX_OUT_BASE;
+                    if let Some((dev_id, _, _)) = rv.output_devices.get(idx) {
+                        (self.on_action)(TrayAction::SelectOutputDevice(Some(dev_id.clone())));
+                    }
+                }
+                id if id >= IDM_ROBX_PROF_BASE && id < IDM_ROBX_PROF_BASE + 32 => {
+                    let idx = id - IDM_ROBX_PROF_BASE;
+                    if let Some((prof_name, _)) = rv.eq_profiles.get(idx) {
+                        (self.on_action)(TrayAction::SelectEqProfile(prof_name.clone()));
+                    }
+                }
                 _ => {}
             }
         }
@@ -889,27 +1620,50 @@ fn run_tray_loop(shared: Arc<Mutex<SharedTray>>, on_action: Box<dyn Fn(TrayActio
         if hwnd.is_null() {
             return;
         }
+        enable_dark_tray_menus(hwnd);
 
+        let firmx_icon = {
+            let mut rgba = crate::logo::render_app_icon_rgba(64);
+            for chunk in rgba.chunks_exact_mut(4) {
+                chunk.swap(0, 2); // RGBA -> BGRA premultiplied-safe Win32 DIB
+            }
+            bgra_pixels_to_hicon(&rgba, 64)
+        };
         let tb_msg_name = wide("TaskbarCreated");
         let mut ctx = Box::new(WindowCtx {
             shared: Arc::clone(&shared),
             on_action,
             current_icon: null_mut(),
+            robx_icon: null_mut(),
+            firmx_icon,
             taskbar_created_msg: RegisterWindowMessageW(tb_msg_name.as_ptr()),
             anim_origin: Instant::now(),
             timer_interval_ms: 0,
+            robx_timer_interval_ms: 0,
             prev_view: TrayView::default(),
             burst_until: None,
         });
+        // Add main RobX tray icon first, then mouse battery as side tray icon
+        ctx.apply_robx_icon(hwnd, true);
         ctx.apply_icon(hwnd, true);
 
         let raw_ctx = Box::into_raw(ctx);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ctx as isize);
         register_mouse_raw_input(hwnd);
-        shared.lock().unwrap().hwnd = hwnd as isize;
+        let (hk_on, hk_binds) = {
+            let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            (g.hotkeys_enabled, g.hotkey_bindings.clone())
+        };
+        let conflicts = set_win_hotkeys(hwnd, hk_on, &hk_binds);
+        {
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.hotkey_conflicts = conflicts;
+            g.hwnd = hwnd as isize;
+        }
 
         // Pick up any update posted while the window was being created
         PostMessageW(hwnd, WM_TRAY_UPDATE, 0, 0);
+        PostMessageW(hwnd, WM_ROBX_TRAY_UPDATE, 0, 0);
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -917,7 +1671,7 @@ fn run_tray_loop(shared: Arc<Mutex<SharedTray>>, on_action: Box<dyn Fn(TrayActio
             DispatchMessageW(&msg);
         }
 
-        shared.lock().unwrap().hwnd = 0;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).hwnd = 0;
         let _ = Box::from_raw(raw_ctx);
     }
 }
@@ -932,6 +1686,7 @@ unsafe extern "system" fn tray_wnd_proc(
     if !ptr.is_null() {
         let ctx = &mut *ptr;
         if msg == ctx.taskbar_created_msg && ctx.taskbar_created_msg != 0 {
+            ctx.apply_robx_icon(hwnd, true);
             ctx.apply_icon(hwnd, true);
             return 0;
         }
@@ -944,9 +1699,15 @@ unsafe extern "system" fn tray_wnd_proc(
                 ctx.apply_icon(hwnd, false);
                 return 0;
             }
+            WM_ROBX_TRAY_UPDATE => {
+                ctx.apply_robx_icon(hwnd, false);
+                return 0;
+            }
             WM_TIMER => {
                 if wparam == TRAY_ANIM_TIMER_ID {
                     ctx.apply_icon(hwnd, false);
+                } else if wparam == ROBX_TRAY_ANIM_TIMER_ID {
+                    ctx.apply_robx_icon(hwnd, false);
                 }
                 return 0;
             }
@@ -958,7 +1719,45 @@ unsafe extern "system" fn tray_wnd_proc(
                 (ctx.on_action)(TrayAction::ShowWindow);
                 return 0;
             }
+            WM_TRAY_HOTKEYS => {
+                let binds = ctx
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .hotkey_bindings
+                    .clone();
+                let conflicts = set_win_hotkeys(hwnd, wparam != 0, &binds);
+                ctx.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .hotkey_conflicts = conflicts;
+                return 0;
+            }
+            WM_HOTKEY_MSG => {
+                match wparam as i32 {
+                    HK_MIC_MUTE => (ctx.on_action)(TrayAction::ToggleMicMute),
+                    HK_CYCLE_SURR => (ctx.on_action)(TrayAction::CycleSurroundMode),
+                    HK_TOGGLE_EQ => (ctx.on_action)(TrayAction::ToggleRobxEq),
+                    HK_OUT_MUTE => (ctx.on_action)(TrayAction::ToggleHeadsetMute),
+                    HK_TOGGLE_MASTER => (ctx.on_action)(TrayAction::ToggleRobxMaster),
+                    HK_MOUSE_LED => {
+                        let next_on = {
+                            let guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                            !guard.view.dongle_led_on
+                        };
+                        (ctx.on_action)(TrayAction::SetDongleLedOn(next_on));
+                    }
+                    HK_MOUSE_REFRESH => (ctx.on_action)(TrayAction::RefreshMouse),
+                    HK_VOL_UP => (ctx.on_action)(TrayAction::AdjustRenderVolume(5)),
+                    HK_VOL_DOWN => (ctx.on_action)(TrayAction::AdjustRenderVolume(-5)),
+                    HK_SHOW_APP => (ctx.on_action)(TrayAction::ShowWindow),
+                    _ => {}
+                }
+                return 0;
+            }
             WM_TRAY_EXIT => {
+                let empty = std::collections::BTreeMap::new();
+                set_win_hotkeys(hwnd, false, &empty);
                 ctx.remove_icon(hwnd);
                 DestroyWindow(hwnd);
                 return 0;
@@ -966,13 +1765,25 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_TRAY_CALLBACK => {
                 let evt = (lparam & 0xFFFF) as u32;
                 match evt {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => (ctx.on_action)(TrayAction::ShowWindow),
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => (ctx.on_action)(TrayAction::OpenMouse),
                     WM_RBUTTONUP => ctx.show_context_menu(hwnd),
                     _ => {}
                 }
                 return 0;
             }
+            WM_ROBX_TRAY_CALLBACK => {
+                let evt = (lparam & 0xFFFF) as u32;
+                match evt {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => (ctx.on_action)(TrayAction::OpenRobX),
+                    WM_MBUTTONUP => (ctx.on_action)(TrayAction::ToggleHeadsetMute),
+                    WM_RBUTTONUP => ctx.show_robx_context_menu(hwnd),
+                    _ => {}
+                }
+                return 0;
+            }
             WM_DESTROY => {
+                let empty = std::collections::BTreeMap::new();
+                set_win_hotkeys(hwnd, false, &empty);
                 ctx.remove_icon(hwnd);
                 PostQuitMessage(0);
                 return 0;
@@ -988,69 +1799,68 @@ fn format_volts(mv: u16) -> String {
 }
 
 fn format_tooltip(v: &TrayView) -> String {
-    if !v.receiver_connected {
-        return format!("FirmX {APP_VERSION} · AJ139 Pro 4K\nReceiver unplugged");
-    }
-    match (v.mouse_online, v.battery_pct, v.battery_mv) {
-        (true, Some(pct), Some(mv)) if mv > 0 => {
-            let state = if v.charging {
-                "Charging"
-            } else if v.battery_updating {
-                "Updating"
-            } else {
-                "On battery"
-            };
-            format!(
-                "FirmX {APP_VERSION} · AJ139 Pro 4K\n{state}: {pct}% ({})",
-                format_volts(mv)
-            )
+    let mouse_line = if !v.receiver_connected {
+        format!("FirmX {APP_VERSION} · AJ139 Pro 4K\nReceiver unplugged")
+    } else {
+        match (v.mouse_online, v.battery_pct, v.battery_mv) {
+            (true, Some(pct), Some(mv)) if mv > 0 => {
+                let state = if v.charging {
+                    "Charging"
+                } else if v.battery_updating {
+                    "Updating"
+                } else {
+                    "On battery"
+                };
+                format!(
+                    "FirmX {APP_VERSION} · AJ139 Pro 4K\n{state}: {pct}% ({})",
+                    format_volts(mv)
+                )
+            }
+            (true, Some(pct), _) => {
+                let state = if v.charging {
+                    "Charging"
+                } else if v.battery_updating {
+                    "Updating"
+                } else {
+                    "On battery"
+                };
+                format!("FirmX {APP_VERSION} · AJ139 Pro 4K\n{state}: {pct}%")
+            }
+            (false, Some(pct), Some(mv)) if mv > 0 => {
+                format!(
+                    "FirmX {APP_VERSION} · AJ139 Pro 4K\nAsleep · Last: {pct}% ({})",
+                    format_volts(mv)
+                )
+            }
+            (false, Some(pct), _) => {
+                format!("FirmX {APP_VERSION} · AJ139 Pro 4K\nAsleep · Last: {pct}%")
+            }
+            (false, None, _) => {
+                format!("FirmX {APP_VERSION} · AJ139 Pro 4K\nAsleep · Move mouse to read battery")
+            }
+            _ => format!("FirmX {APP_VERSION} · AJ139 Pro 4K\nConnected"),
         }
-        (true, Some(pct), _) => {
-            let state = if v.charging {
-                "Charging"
-            } else if v.battery_updating {
-                "Updating"
-            } else {
-                "On battery"
-            };
-            format!("FirmX {APP_VERSION} · AJ139 Pro 4K\n{state}: {pct}%")
+    };
+    if v.headset_connected {
+        let vol = if v.headset_muted {
+            "Muted".to_string()
+        } else {
+            format!("{}%", v.headset_vol_pct)
+        };
+        let mode = if v.headset_mode.is_empty() {
+            "2.4G"
+        } else {
+            v.headset_mode.as_str()
+        };
+        if let Some(bp) = v.headset_battery_pct {
+            format!("{mouse_line}\nWHG03P ({mode}): {vol} · {bp}%")
+        } else if v.headset_charging {
+            format!("{mouse_line}\nWHG03P ({mode}): {vol} · Charging")
+        } else {
+            format!("{mouse_line}\nWHG03P ({mode}): {vol}")
         }
-        (false, Some(pct), Some(mv)) if mv > 0 => {
-            format!(
-                "FirmX {APP_VERSION} · AJ139 Pro 4K\nAsleep · Last: {pct}% ({})",
-                format_volts(mv)
-            )
-        }
-        (false, Some(pct), _) => {
-            format!("FirmX {APP_VERSION} · AJ139 Pro 4K\nAsleep · Last: {pct}%")
-        }
-        (false, None, _) => {
-            format!("FirmX {APP_VERSION} · AJ139 Pro 4K\nAsleep · Move mouse to read battery")
-        }
-        _ => format!("FirmX {APP_VERSION} · AJ139 Pro 4K\nConnected"),
-    }
-}
-
-fn format_menu_status(v: &TrayView) -> String {
-    if !v.receiver_connected {
-        return "Receiver unplugged".to_string();
-    }
-    match (v.mouse_online, v.battery_pct, v.battery_mv) {
-        (true, Some(pct), Some(mv)) if mv > 0 => {
-            let state = if v.charging {
-                "Charging"
-            } else if v.battery_updating {
-                "Updating"
-            } else {
-                "Battery"
-            };
-            format!("{state}: {pct}% · {}", format_volts(mv))
-        }
-        (false, Some(pct), Some(mv)) if mv > 0 => {
-            format!("Asleep · Last: {pct}% ({})", format_volts(mv))
-        }
-        (false, _, _) => "Mouse is asleep".to_string(),
-        _ => "Connected".to_string(),
+    } else {
+        mouse_line
     }
 }
 
@@ -1100,6 +1910,9 @@ fn rasterize_text_mask(text: &str, font_px: i32) -> Option<(usize, usize, Vec<f3
         let hbm: HBITMAP =
             CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0);
         if hbm.is_null() || bits_ptr.is_null() {
+            if !hbm.is_null() {
+                DeleteObject(hbm as _);
+            }
             DeleteDC(hdc);
             return None;
         }
@@ -1798,10 +2611,189 @@ impl WinPointerClient {
     }
 }
 
-fn render_battery_icon(v: &TrayView, phase_secs: f32, burst_t: Option<f32>) -> HICON {
-    let size = native_tray_icon_size();
-    let px = render_battery_bitmap_sized(v, phase_secs, burst_t, size);
+fn format_robx_tooltip(rv: &RobxTrayView) -> String {
+    let dev = if rv.output_name.is_empty() {
+        "No Output".to_string()
+    } else {
+        rv.output_name.clone()
+    };
+    let status = if !rv.apo_ready {
+        "Setup Needed".to_string()
+    } else if rv.muted {
+        "Muted".to_string()
+    } else if !rv.master_enabled {
+        format!("Vol {} · Bypassed", rv.vol_pct)
+    } else {
+        let eq_part = if rv.eq_enabled {
+            if rv.active_profile.is_empty() {
+                "EQ: On".to_string()
+            } else {
+                format!("EQ: {}", rv.active_profile)
+            }
+        } else {
+            "EQ: Off".to_string()
+        };
+        let surr_part = if rv.surround_label.is_empty() || rv.surround_label == "Off" {
+            "Rob3D: Off".to_string()
+        } else {
+            format!("Rob3D: {}", rv.surround_label)
+        };
+        let eng = if rv.engine_is_robx { "RobX" } else { "Boom3D" };
+        format!("{eng} · Vol {} · {eq_part} · {surr_part}", rv.vol_pct)
+    };
+    format!("RobX · {dev}\n{status}")
+}
 
+/// Option A: Supersampled transparent monochrome Spectrum Monolith (3-bar acoustic equalizer)
+/// with silky 22 fps fluid animation: pure white center blade & silver outer blades when live,
+/// amber center when setup needed, calm low slate when bypassed, and crisp red slash when muted.
+fn render_robx_bitmap_sized(rv: &RobxTrayView, phase_secs: f32, size: usize) -> Vec<u8> {
+    let size = size.clamp(16, 64);
+    let ss: usize = 4;
+    let hr = size * ss;
+    let coord_scale = 32.0_f32 / hr as f32;
+
+    let sdf_rrect = |px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32| -> f32 {
+        let qx = (px - cx).abs() - (hx - r);
+        let qy = (py - cy).abs() - (hy - r);
+        let ox = qx.max(0.0);
+        let oy = qy.max(0.0);
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+    };
+
+    let sdf_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32| -> f32 {
+        let pax = px - ax;
+        let pay = py - ay;
+        let bax = bx - ax;
+        let bay = by - ay;
+        let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
+        let dx = pax - bax * h;
+        let dy = pay - bay * h;
+        (dx * dx + dy * dy).sqrt() - r
+    };
+
+    let live = rv.apo_ready && rv.master_enabled && !rv.muted;
+    let bypassed = rv.apo_ready && !rv.master_enabled && !rv.muted;
+    let setup_needed = !rv.apo_ready && !rv.muted;
+    let pulse = 0.5 + 0.5 * (phase_secs * 2.6).sin();
+
+    // Exact Option A bottom-anchored 3-bar geometry (in 32x32 logical coordinate space)
+    let bot = 27.6_f32;
+    let max_h = 22.8_f32;
+    let bar_hx = 3.05_f32;
+    let bar_rad = 2.65_f32;
+    let xs: [f32; 3] = [6.5, 16.0, 25.5];
+
+    let fracs: [f32; 3] = if live {
+        [
+            0.48 + 0.34 * (phase_secs * 2.85).sin(),
+            0.66 + 0.28 * (phase_secs * 3.70 + 1.35).sin(),
+            0.46 + 0.34 * (phase_secs * 3.20 + 2.65).sin(),
+        ]
+    } else if bypassed {
+        [0.34, 0.34, 0.34]
+    } else if setup_needed {
+        [0.54, 0.72 + 0.16 * pulse, 0.62]
+    } else {
+        // Muted: clear iconic heights under crisp diagonal slash
+        [0.56, 0.84, 0.64]
+    };
+
+    let primary_rgb = [182.0 / 255.0, 186.0 / 255.0, 196.0 / 255.0];
+    let center_white_rgb = [1.0_f32, 1.0_f32, 1.0_f32];
+    let amber_rgb = [252.0 / 255.0, 211.0 / 255.0, 77.0 / 255.0];
+    let slate_rgb = [138.0 / 255.0, 144.0 / 255.0, 164.0 / 255.0];
+    let red_rgb = [248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0];
+
+    let bar_styles: [([f32; 3], f32); 3] = if rv.muted {
+        [(red_rgb, 0.48), (red_rgb, 0.48), (red_rgb, 0.48)]
+    } else if bypassed {
+        [(slate_rgb, 0.94), (slate_rgb, 0.94), (slate_rgb, 0.94)]
+    } else if setup_needed {
+        let ab = 0.78 + 0.22 * pulse;
+        let a_col = [amber_rgb[0] * ab, amber_rgb[1] * ab, amber_rgb[2] * ab];
+        [(primary_rgb, 0.96), (a_col, 1.0), (primary_rgb, 0.96)]
+    } else {
+        [(primary_rgb, 0.96), (center_white_rgb, 1.0), (primary_rgb, 0.96)]
+    };
+
+    let mut rects: [(f32, f32, f32); 3] = [(0.0, 0.0, 0.0); 3];
+    for i in 0..3 {
+        let bh = (max_h * fracs[i]).max(bar_hx * 2.0);
+        let hy = bh * 0.5;
+        let cy = bot - hy;
+        rects[i] = (xs[i], cy, hy);
+    }
+
+    let aa = (coord_scale * 1.15).max(0.12);
+    let mut hi = vec![0.0_f32; hr * hr * 4];
+    for y in 0..hr {
+        let py = (y as f32 + 0.5) * coord_scale;
+        for x in 0..hr {
+            let px = (x as f32 + 0.5) * coord_scale;
+            let mut col = [0.0_f32; 4];
+
+            for i in 0..3 {
+                let (bx, bcy, bhy) = rects[i];
+                let d = sdf_rrect(px, py, bx, bcy, bar_hx, bhy, bar_rad.min(bhy));
+                let cov = ((aa - d) / (2.0 * aa)).clamp(0.0, 1.0);
+                if cov > 0.001 {
+                    let (rgb, alpha) = bar_styles[i];
+                    blend_over_rgba(&mut col, rgb[0], rgb[1], rgb[2], cov * alpha);
+                }
+            }
+
+            if rv.muted {
+                let d_slash = sdf_seg(px, py, 5.2, 26.8, 26.8, 5.2, 1.70);
+                let cov_s = ((aa - d_slash) / (2.0 * aa)).clamp(0.0, 1.0);
+                if cov_s > 0.001 {
+                    blend_over_rgba(&mut col, red_rgb[0], red_rgb[1], red_rgb[2], cov_s);
+                }
+            }
+
+            let idx = (y * hr + x) * 4;
+            hi[idx] = col[0] * col[3];
+            hi[idx + 1] = col[1] * col[3];
+            hi[idx + 2] = col[2] * col[3];
+            hi[idx + 3] = col[3];
+        }
+    }
+
+    let mut px = vec![0u8; size * size * 4];
+    let inv_area = 1.0 / ((ss * ss) as f32);
+    for dy in 0..size {
+        for dx in 0..size {
+            let mut r = 0.0_f32;
+            let mut g = 0.0_f32;
+            let mut b = 0.0_f32;
+            let mut a = 0.0_f32;
+            for sy in 0..ss {
+                let row = (dy * ss + sy) * hr;
+                for sx in 0..ss {
+                    let idx = (row + dx * ss + sx) * 4;
+                    r += hi[idx];
+                    g += hi[idx + 1];
+                    b += hi[idx + 2];
+                    a += hi[idx + 3];
+                }
+            }
+            let out_i = (dy * size + dx) * 4;
+            px[out_i] = ((b * inv_area).clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[out_i + 1] = ((g * inv_area).clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[out_i + 2] = ((r * inv_area).clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[out_i + 3] = ((a * inv_area).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    px
+}
+
+fn render_robx_icon(rv: &RobxTrayView, phase_secs: f32) -> HICON {
+    let size = native_tray_icon_size();
+    let px = render_robx_bitmap_sized(rv, phase_secs, size);
+    bgra_pixels_to_hicon(&px, size)
+}
+
+fn bgra_pixels_to_hicon(px: &[u8], size: usize) -> HICON {
     unsafe {
         let mut bmi: BITMAPINFO = zeroed();
         bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -1840,6 +2832,12 @@ fn render_battery_icon(v: &TrayView, phase_secs: f32, burst_t: Option<f32>) -> H
         }
         icon
     }
+}
+
+fn render_battery_icon(v: &TrayView, phase_secs: f32, burst_t: Option<f32>) -> HICON {
+    let size = native_tray_icon_size();
+    let px = render_battery_bitmap_sized(v, phase_secs, burst_t, size);
+    bgra_pixels_to_hicon(&px, size)
 }
 
 fn zeroed_nid() -> NOTIFYICONDATAW {
@@ -2001,5 +2999,79 @@ mod tests {
         }
         assert!(peak > 4_000, "chime peak should be clearly audible ({peak})");
         assert!(peak < 22_000, "chime should stay gentle without clipping ({peak})");
+    }
+
+    #[test]
+    fn robx_option_a_tray_icon_renders_transparent_monolith_bars_and_animates_smoothly() {
+        let live = RobxTrayView {
+            apo_ready: true,
+            has_output: true,
+            master_enabled: true,
+            engine_is_robx: true,
+            eq_enabled: true,
+            surround_label: "Off".to_string(),
+            active_profile: "robroidx".to_string(),
+            output_name: "Studio Pro WHG03P".to_string(),
+            vol_pct: 84,
+            muted: false,
+            is_auto_output: true,
+            ..Default::default()
+        };
+        let tip = format_robx_tooltip(&live);
+        assert!(tip.contains("RobX · Studio Pro WHG03P"));
+        assert!(tip.contains("Vol 84"));
+        assert!(tip.contains("EQ: robroidx"));
+
+        // Verify live Option A icon animates smoothly at high cadence (45 ms ~22 fps)
+        let f0 = render_robx_bitmap_sized(&live, 0.0, 32);
+        let f1 = render_robx_bitmap_sized(&live, 0.35, 32);
+        assert_ne!(f0, f1, "live Option A RobX tray icon should animate smoothly across frames");
+        assert_eq!(desired_robx_timer_ms(&live), 45);
+
+        for sz in [16usize, 20, 24, 32] {
+            let px = render_robx_bitmap_sized(&live, 0.0, sz);
+            assert_eq!(px.len(), sz * sz * 4);
+            // Fully transparent corners (no squircle background box!)
+            assert_eq!(px[3], 0, "size={sz} top-left corner should be fully transparent");
+            assert_eq!(px[(sz - 1) * 4 + 3], 0, "size={sz} top-right corner should be transparent");
+            // Center pillar is crisp pure white (brighter than outer silver pillars)
+            let mid_y = ((20.0_f32 / 32.0) * sz as f32).floor() as usize;
+            let c_idx = (mid_y * sz + (sz / 2)) * 4;
+            assert!(
+                px[c_idx] > 235 && px[c_idx + 1] > 235 && px[c_idx + 2] > 235 && px[c_idx + 3] > 220,
+                "size={sz} center Option A pillar should be pure monochrome white"
+            );
+            // Left pillar is crisp monochrome silver-white (slightly softer than pure white center blade)
+            let left_x = ((6.5_f32 / 32.0) * sz as f32).floor() as usize;
+            let l_idx = (mid_y * sz + left_x) * 4;
+            assert!(
+                px[l_idx] >= 160
+                    && px[l_idx + 1] >= 160
+                    && px[l_idx + 2] >= 160
+                    && px[l_idx + 3] >= 210
+                    && px[c_idx + 2] > px[l_idx + 2],
+                "size={sz} left Option A pillar should be crisp monochrome silver"
+            );
+        }
+
+        // Muted renders crimson diagonal slash and stops timer
+        let mut muted = live.clone();
+        muted.muted = true;
+        assert_eq!(desired_robx_timer_ms(&muted), 0);
+        let m_px = render_robx_bitmap_sized(&muted, 0.0, 32);
+        let c_idx = (16 * 32 + 16) * 4;
+        assert!(
+            m_px[c_idx + 2] > m_px[c_idx + 1].saturating_add(60) && m_px[c_idx + 3] > 200,
+            "muted Option A diagonal slash should be crimson"
+        );
+        assert!(format_robx_tooltip(&muted).contains("Muted"));
+
+        // Bypassed renders calm low slate bars and stays static
+        let mut bypass = live.clone();
+        bypass.master_enabled = false;
+        assert_eq!(desired_robx_timer_ms(&bypass), 0);
+        let b_px = render_robx_bitmap_sized(&bypass, 0.0, 32);
+        assert_ne!(b_px, render_robx_bitmap_sized(&live, 0.0, 32));
+        assert!(format_robx_tooltip(&bypass).contains("Bypassed"));
     }
 }

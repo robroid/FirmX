@@ -56,9 +56,9 @@ Start-Sleep -Milliseconds 300
 
 # 3. Build optimized release binary
 Write-Host "[2/4] Building FirmX.exe v$newVer (release)..." -ForegroundColor Cyan
-cargo build --release
+cargo build --release --workspace
 if ($LASTEXITCODE -ne 0) {
-    throw "cargo build --release failed with exit code $LASTEXITCODE"
+    throw "cargo build --release --workspace failed with exit code $LASTEXITCODE"
 }
 
 # 4. Find Inno Setup 6 and compile Windows Setup installer
