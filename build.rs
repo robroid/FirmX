@@ -72,10 +72,11 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "FirmX"
+      VALUE "CompanyName", "robroid"
       VALUE "FileDescription", "FirmX"
       VALUE "FileVersion", "{ver}"
       VALUE "InternalName", "FirmX"
+      VALUE "LegalCopyright", "robroid"
       VALUE "OriginalFilename", "FirmX.exe"
       VALUE "ProductName", "FirmX"
       VALUE "ProductVersion", "{ver}"

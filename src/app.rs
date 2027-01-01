@@ -7378,6 +7378,12 @@ impl FirmXApp {
                                 });
                             });
                             ui.horizontal(|ui| {
+                                ui.label(txt_reg("Created by", 11.2, INK_DIM));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(txt_med("robroid", 11.2, INK_HIGH));
+                                });
+                            });
+                            ui.horizontal(|ui| {
                                 ui.label(txt_reg("Source code", 11.2, INK_DIM));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(txt_med("github.com/robroid/FirmX", 11.2, INK_HIGH));

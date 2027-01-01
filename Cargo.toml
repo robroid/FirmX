@@ -5,6 +5,7 @@ members = [".", "robx_dsp"]
 name = "FirmX"
 version = "1.1.1"
 edition = "2021"
+authors = ["robroid"]
 description = "FirmX multi-device Windows peripheral & RobX Audio suite (RobX / Rob3D, Ajazz AJ139 Pro 4K, Fantech Studio Pro WHG03P)"
 
 [[bin]]

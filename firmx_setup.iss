@@ -6,7 +6,8 @@
 #endif
 
 #define MyAppName "FirmX"
-#define MyAppPublisher "FirmX"
+#define MyAppPublisher "robroid"
+#define MyAppURL "https://github.com/robroid/FirmX"
 #define MyAppExeName "FirmX.exe"
 
 [Setup]
@@ -15,6 +16,11 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} v{#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}
+AppUpdatesURL={#MyAppURL}/releases
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoCopyright={#MyAppPublisher}
 UninstallDisplayName={#MyAppName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
