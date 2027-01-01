@@ -3684,7 +3684,7 @@ impl FirmXApp {
                     let lbl = if busy { "Installing..." } else { "Install RobX Engine" };
                     ui.add_enabled_ui(!busy, |ui| {
                         if channel_action_pill_tone(ui, ChannelPillIcon::Plug, lbl, vec2(bw, 28.0), ChannelPillTone::Primary)
-                            .on_hover_text("Installs Equalizer APO and automatically attaches ALL audio devices on this PC")
+                            .on_hover_text("Deploys the DLL-only Equalizer APO (GPLv2) hook engine into C:\\Program Files\\FirmX\\engine and attaches all audio devices (no GUI apps)")
                             .clicked()
                         {
                             self.send_hs(HeadsetCommand::InstallRobXEngine);
@@ -3703,15 +3703,25 @@ impl FirmXApp {
                             self.send_hs(HeadsetCommand::InstallRobXEngine);
                         }
                     });
-                    if channel_action_pill_tone(
-                        ui,
-                        ChannelPillIcon::Sliders,
-                        if bw < 122.0 { "Selector" } else { "Device Selector" },
-                        vec2(bw, 28.0),
-                        ChannelPillTone::Subtle,
-                    )
-                    .on_hover_text("Open Equalizer APO Device Selector for manual endpoint overrides")
-                    .clicked()
+                    let has_selector = self
+                        .hs_snap
+                        .eq_apo
+                        .install_path
+                        .as_ref()
+                        .is_some_and(|d| {
+                            d.join("DeviceSelector.exe").exists()
+                                || d.join("Configurator.exe").exists()
+                        });
+                    if has_selector
+                        && channel_action_pill_tone(
+                            ui,
+                            ChannelPillIcon::Sliders,
+                            if bw < 122.0 { "Selector" } else { "Device Selector" },
+                            vec2(bw, 28.0),
+                            ChannelPillTone::Subtle,
+                        )
+                        .on_hover_text("Open Equalizer APO Device Selector for manual endpoint overrides")
+                        .clicked()
                     {
                         self.send_hs(HeadsetCommand::LaunchEqApoConfigurator);
                     }
@@ -6101,8 +6111,8 @@ fn draw_fx_icon_badge(ui: &mut Ui, kind: FxIconKind, active: bool) {
     }
 }
 
-/// Option 2B: Studio Bento Effect Tile with custom vector icon badge, toggle,
-/// plain-English description, and direct-drag / scrollwheel fill bar.
+/// Option D studio bento tile: custom 2D vector icon badge, toggle switch,
+/// plain-English description, smooth detent-rail slider, and clickable `%` input chip.
 fn fx_bento_tile(
     ui: &mut Ui,
     tile_w: f32,
@@ -6115,6 +6125,12 @@ fn fx_bento_tile(
     let mut toggled = false;
     let mut changed = false;
     let mut released = false;
+
+    let edit_id = ui.id().with(("fx_pct_edit_on", title));
+    let buf_id = ui.id().with(("fx_pct_edit_buf", title));
+    let open_id = ui.id().with(("fx_pct_edit_open", title));
+    let anim_id = ui.id().with(("fx_slider_anim", title));
+    let hov_id = ui.id().with(("fx_slider_hov", title));
 
     Frame::NONE
         .fill(if *on { Color32::from_rgb(20, 21, 27) } else { BG_STAGE })
@@ -6141,31 +6157,36 @@ fn fx_bento_tile(
                     });
                 });
 
-                // Row 2: Name + percentage + plain-English description
+                // Row 2: Name + plain-English description (% lives beside slider in Option D chip)
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.horizontal(|ui| {
-                        ui.label(txt_semi(title, 11.4, if *on { INK_PURE } else { INK_HIGH }));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(txt_semi(
-                                format!("{val}%"),
-                                10.6,
-                                if *on { INK_PURE } else { INK_DIM },
-                            ));
-                        });
-                    });
+                    ui.label(txt_semi(title, 11.4, if *on { INK_PURE } else { INK_HIGH }));
                     ui.label(txt_reg(desc, 9.4, INK_DIM));
                 });
 
-                // Row 3: Interactive direct-drag + scrollwheel fill-bar slider
-                let (bar, resp) = ui.allocate_exact_size(vec2(inner_w, 19.0), Sense::click_and_drag());
+                // Row 3 (Option D): Detent Rail Slider + Permanent Clickable % Input Chip
+                let chip_w = 46.0_f32;
+                let gap = 8.0_f32;
+                let row_h = 21.0_f32;
+                let slider_w = (inner_w - chip_w - gap).max(48.0);
                 let enabled = ui.is_enabled();
+
+                let (row_rect, _) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::hover());
+                let bar = Rect::from_min_size(row_rect.min, vec2(slider_w, row_h));
+                let chip_r = Rect::from_min_size(
+                    pos2(row_rect.right() - chip_w, row_rect.top()),
+                    vec2(chip_w, row_h),
+                );
+
+                // --- Slider interaction ---
+                let resp = ui.interact(bar, ui.id().with(("fx_slider", title)), Sense::click_and_drag());
                 if enabled && (resp.hovered() || resp.dragged()) {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }
                 if enabled && (resp.dragged() || resp.clicked()) {
                     if let Some(pos) = resp.interact_pointer_pos() {
-                        let frac = ((pos.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+                        let frac = ((pos.x - (bar.left() + 6.5)) / (bar.width() - 13.0).max(1.0))
+                            .clamp(0.0, 1.0);
                         let next = (frac * 100.0).round() as u8;
                         if !*on {
                             *on = true;
@@ -6202,40 +6223,204 @@ fn fx_bento_tile(
                     released = true;
                 }
 
+                // --- Detent Rail visual (0 ms latency when dragging, smooth ease on click/scroll/type) ---
+                let target_frac = (*val as f32 / 100.0).clamp(0.0, 1.0);
+                let disp_frac = if resp.dragged() {
+                    let _ = ui.ctx().animate_value_with_time(anim_id, target_frac, 0.0);
+                    target_frac
+                } else {
+                    ui.ctx().animate_value_with_time(anim_id, target_frac, 0.09)
+                };
+                let hov_t = ui
+                    .ctx()
+                    .animate_bool_responsive(hov_id, enabled && (resp.hovered() || resp.dragged()));
+
                 let bp = ui.painter();
-                bp.rect_filled(bar, CornerRadius::same(6), BG_VOID);
-                let frac = (*val as f32 / 100.0).clamp(0.0, 1.0);
-                let fw = bar.width() * frac;
-                if fw > 1.0 {
-                    let fill_r = Rect::from_min_size(bar.min, vec2(fw, bar.height()));
-                    bp.rect_filled(
-                        fill_r,
-                        CornerRadius::same(6),
-                        if *on {
-                            Color32::from_white_alpha(52)
-                        } else {
-                            Color32::from_white_alpha(20)
-                        },
-                    );
-                    let cap_x = (bar.left() + fw).clamp(bar.left() + 1.5, bar.right() - 1.5);
-                    bp.line_segment(
-                        [pos2(cap_x, bar.top() + 2.5), pos2(cap_x, bar.bottom() - 2.5)],
-                        Stroke::new(2.0_f32, if *on { INK_PURE } else { INK_DIM }),
-                    );
-                }
+                let cy = bar.center().y;
+                let rail_l = bar.left() + 6.5;
+                let rail_r = (bar.right() - 6.5).max(rail_l + 8.0);
+                let track = Rect::from_min_max(pos2(rail_l, cy - 3.0), pos2(rail_r, cy + 3.0));
+                bp.rect_filled(track, CornerRadius::same(3), Color32::from_rgb(23, 24, 32));
                 bp.rect_stroke(
-                    bar,
-                    CornerRadius::same(6),
-                    Stroke::new(
-                        0.9_f32,
-                        if resp.hovered() || resp.dragged() {
-                            if *on { INK_HIGH } else { BORDER_STRONG }
-                        } else {
-                            BORDER_HAIR
-                        },
-                    ),
+                    track,
+                    CornerRadius::same(3),
+                    Stroke::new(0.9_f32, Color32::from_white_alpha(15)),
                     StrokeKind::Inside,
                 );
+
+                // 50% center detent tick
+                let mid_x = track.center().x;
+                bp.line_segment(
+                    [pos2(mid_x, track.top() - 2.5), pos2(mid_x, track.bottom() + 2.5)],
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(46)),
+                );
+
+                // Smooth horizontal gradient fill
+                let thumb_x = rail_l + (rail_r - rail_l) * disp_frac;
+                if thumb_x > rail_l + 1.0 {
+                    let fill_r = Rect::from_min_max(track.min, pos2(thumb_x, track.max.y));
+                    let (c_left, c_right) = if *on {
+                        (Color32::from_rgba_unmultiplied(245, 245, 247, 102), INK_PURE)
+                    } else {
+                        (
+                            Color32::from_white_alpha(26),
+                            Color32::from_white_alpha(58),
+                        )
+                    };
+                    let mut mesh = egui::Mesh::default();
+                    let v0 = mesh.vertices.len() as u32;
+                    mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.left_top(), uv: egui::epaint::WHITE_UV, color: c_left });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.right_top(), uv: egui::epaint::WHITE_UV, color: c_right });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.right_bottom(), uv: egui::epaint::WHITE_UV, color: c_right });
+                    mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.left_bottom(), uv: egui::epaint::WHITE_UV, color: c_left });
+                    mesh.add_triangle(v0, v0 + 1, v0 + 2);
+                    mesh.add_triangle(v0, v0 + 2, v0 + 3);
+                    bp.add(egui::Shape::mesh(mesh));
+                }
+
+                // Machined rounded-square thumb with subtle shadow & hover scale
+                let thumb_sz = 12.6 + hov_t * 2.0;
+                let thumb_r = Rect::from_center_size(pos2(thumb_x, cy), vec2(thumb_sz, thumb_sz));
+                bp.rect_filled(
+                    thumb_r.translate(vec2(0.0, 1.5)),
+                    CornerRadius::same(4),
+                    Color32::from_black_alpha(150),
+                );
+                bp.rect_filled(
+                    thumb_r,
+                    CornerRadius::same(4),
+                    if *on { INK_PURE } else { Color32::from_rgb(86, 88, 98) },
+                );
+                bp.rect_stroke(
+                    thumb_r,
+                    CornerRadius::same(4),
+                    Stroke::new(1.4_f32, Color32::from_rgb(11, 12, 16)),
+                    StrokeKind::Inside,
+                );
+
+                // --- Permanent clickable % input chip ---
+                let mut is_editing = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(edit_id).unwrap_or(false));
+                if !is_editing {
+                    let chip_resp = ui
+                        .interact(chip_r, ui.id().with(("fx_pct_chip", title)), Sense::click())
+                        .on_hover_text("Click to type percentage (0-100)");
+                    if enabled && chip_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                    }
+                    let cp = ui.painter();
+                    let bg = if chip_resp.hovered() {
+                        Color32::from_white_alpha(26)
+                    } else if *on {
+                        Color32::from_white_alpha(24)
+                    } else {
+                        Color32::from_white_alpha(13)
+                    };
+                    let bd = if chip_resp.hovered() {
+                        BORDER_STRONG
+                    } else if *on {
+                        BORDER_SUB
+                    } else {
+                        BORDER_HAIR
+                    };
+                    cp.rect_filled(chip_r, CornerRadius::same(5), bg);
+                    cp.rect_stroke(chip_r, CornerRadius::same(5), Stroke::new(0.9_f32, bd), StrokeKind::Inside);
+                    cp.text(
+                        chip_r.center(),
+                        Align2::CENTER_CENTER,
+                        format!("{val}%"),
+                        font_semi(10.5),
+                        if *on || chip_resp.hovered() { INK_PURE } else { INK_DIM },
+                    );
+                    if enabled && chip_resp.clicked() {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(edit_id, true);
+                            d.insert_temp(buf_id, format!("{val}"));
+                            d.insert_temp(open_id, true);
+                        });
+                    }
+                } else {
+                    let mut buf = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<String>(buf_id).unwrap_or_else(|| format!("{val}")));
+                    let just_opened = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+
+                    ui.painter().rect_filled(chip_r, CornerRadius::same(5), Color32::from_rgb(8, 8, 11));
+                    ui.painter().rect_stroke(
+                        chip_r,
+                        CornerRadius::same(5),
+                        Stroke::new(1.0_f32, BORDER_STRONG),
+                        StrokeKind::Inside,
+                    );
+
+                    let mut commit = false;
+                    let mut cancel = false;
+                    let inner_r = chip_r.shrink2(vec2(3.0, 1.5));
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_r), |ui| {
+                        let te_id = ui.id().with(("fx_pct_te", title));
+                        let out = egui::TextEdit::singleline(&mut buf)
+                            .id(te_id)
+                            .font(font_semi(10.5))
+                            .text_color(INK_PURE)
+                            .frame(false)
+                            .horizontal_align(Align::Center)
+                            .desired_width(inner_r.width())
+                            .show(ui);
+                        if just_opened {
+                            out.response.request_focus();
+                            let mut state = out.state;
+                            let end = egui::text::CCursor::new(buf.chars().count());
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    end,
+                                )));
+                            state.store(ui.ctx(), te_id);
+                            ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
+                        } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cancel = true;
+                        } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            commit = true;
+                        } else if out.response.lost_focus() {
+                            commit = true;
+                        }
+                    });
+                    if !cancel && !commit && !just_opened && ui.ctx().input(|i| i.pointer.any_pressed()) {
+                        if let Some(ppos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                            if !chip_r.contains(ppos) {
+                                commit = true;
+                            }
+                        }
+                    }
+
+                    if commit {
+                        let trimmed = buf.trim().trim_end_matches('%').trim();
+                        if let Ok(parsed) = trimmed.parse::<i32>() {
+                            let next = parsed.clamp(0, 100) as u8;
+                            if !*on {
+                                *on = true;
+                                toggled = true;
+                            }
+                            if next != *val {
+                                *val = next;
+                                changed = true;
+                                released = true;
+                            }
+                        }
+                        is_editing = false;
+                    } else if cancel {
+                        is_editing = false;
+                    }
+
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(edit_id, is_editing);
+                        d.insert_temp(buf_id, buf);
+                    });
+                }
             });
         });
 

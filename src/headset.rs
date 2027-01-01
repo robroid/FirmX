@@ -1870,7 +1870,14 @@ impl HeadsetWorker {
             }
             HeadsetCommand::LaunchEqApoConfigurator => {
                 if let Some(dir) = self.snap.eq_apo.install_path.clone() {
-                    if let Err(e) = launch_eq_apo_configurator(&dir) {
+                    if !dir.join("DeviceSelector.exe").exists()
+                        && !dir.join("Configurator.exe").exists()
+                    {
+                        self.toast(
+                            "DLL-only RobX Engine active. Use 'Attach All Devices' to re-hook endpoints.",
+                            false,
+                        );
+                    } else if let Err(e) = launch_eq_apo_configurator(&dir) {
                         self.toast(e, true);
                     } else {
                         self.toast(

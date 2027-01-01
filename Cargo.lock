@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "FirmX"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "eframe",
  "robx_dsp",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "robx_dsp"
-version = "1.1.0"
+version = "1.1.1"
 
 [[package]]
 name = "rustc_version"

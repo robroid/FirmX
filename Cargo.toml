@@ -3,7 +3,7 @@ members = [".", "robx_dsp"]
 
 [package]
 name = "FirmX"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "FirmX multi-device Windows peripheral & RobX Audio suite (RobX / Rob3D, Ajazz AJ139 Pro 4K, Fantech Studio Pro WHG03P)"
 

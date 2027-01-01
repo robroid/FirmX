@@ -27,8 +27,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows_sys::Win32::UI::Input::{
@@ -226,6 +226,7 @@ unsafe fn record_if_real_mouse_activity(lparam: LPARAM) {
 
 pub const APP_WINDOW_TITLE: &str = "FirmX";
 pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+pub const APP_USER_MODEL_ID: &str = "FirmX.App";
 const TRAY_CLASS_NAME: &str = "FirmXTrayHostClass";
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "FirmX";
@@ -244,6 +245,10 @@ const TRAY_ANIM_TIMER_ID: usize = 1;
 const ROBX_TRAY_ANIM_TIMER_ID: usize = 2;
 
 const WM_HOTKEY_MSG: u32 = 0x0312;
+const WM_CLOSE_MSG: u32 = 0x0010;
+const WM_QUERYENDSESSION_MSG: u32 = 0x0011;
+const WM_ENDSESSION_MSG: u32 = 0x0016;
+static END_SESSION_QUIT_SENT: AtomicBool = AtomicBool::new(false);
 const HK_MIC_MUTE: i32 = 1;
 const HK_CYCLE_SURR: i32 = 2;
 const HK_TOGGLE_EQ: i32 = 3;
@@ -308,6 +313,101 @@ unsafe fn enable_dark_tray_menus(hwnd: HWND) {
     }
 }
 
+#[link(name = "shell32")]
+extern "system" {
+    fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+}
+
+fn find_app_icon_ico_path() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join("assets").join("app_icon.ico");
+            if direct.exists() {
+                return Some(direct);
+            }
+        }
+        for anc in exe.ancestors().skip(1).take(3) {
+            let cand = anc.join("assets").join("app_icon.ico");
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+        if exe.exists() {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+/// Registers an explicit Windows `AppUserModelID` (`FirmX.App`) and HKCU icon metadata so
+/// Windows 10/11 toast notifications display the crisp FirmX logo in the small top-left header
+/// as well as the large body icon across all FirmX notifications.
+pub fn init_windows_app_identity() {
+    let aumid_w = wide(APP_USER_MODEL_ID);
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(aumid_w.as_ptr());
+
+        let subkey = wide(&format!("Software\\Classes\\AppUserModelId\\{APP_USER_MODEL_ID}"));
+        let mut hkey: HKEY = null_mut();
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            null(),
+            0,
+            KEY_SET_VALUE,
+            null(),
+            &mut hkey,
+            null_mut(),
+        );
+        if rc == ERROR_SUCCESS && !hkey.is_null() {
+            let name_val = wide("DisplayName");
+            let name_data = wide("FirmX");
+            let _ = RegSetValueExW(
+                hkey,
+                name_val.as_ptr(),
+                0,
+                REG_SZ,
+                name_data.as_ptr() as *const u8,
+                (name_data.len() * 2) as u32,
+            );
+            if let Some(ico) = find_app_icon_ico_path() {
+                let uri_val = wide("IconUri");
+                let uri_data = wide(&ico.to_string_lossy());
+                let _ = RegSetValueExW(
+                    hkey,
+                    uri_val.as_ptr(),
+                    0,
+                    REG_SZ,
+                    uri_data.as_ptr() as *const u8,
+                    (uri_data.len() * 2) as u32,
+                );
+            }
+            let bg_val = wide("IconBackgroundColor");
+            let bg_data = wide("FF060607");
+            let _ = RegSetValueExW(
+                hkey,
+                bg_val.as_ptr(),
+                0,
+                REG_SZ,
+                bg_data.as_ptr() as *const u8,
+                (bg_data.len() * 2) as u32,
+            );
+            let show_val = wide("ShowInSettings");
+            let show_on: u32 = 1;
+            let _ = RegSetValueExW(
+                hkey,
+                show_val.as_ptr(),
+                0,
+                REG_DWORD,
+                &show_on as *const u32 as *const u8,
+                size_of::<u32>() as u32,
+            );
+            RegCloseKey(hkey);
+        }
+    }
+}
+
 unsafe fn set_win_hotkeys(
     hwnd: HWND,
     enabled: bool,
@@ -364,6 +464,7 @@ const IDM_HEADER: usize = 1003;
 const IDM_LED_SOLID: usize = 1012;
 const IDM_LED_OFF: usize = 1013;
 const IDM_LED_BATTERY: usize = 1014;
+const IDM_LED_FOLLOW_DPI: usize = 1015;
 const IDM_AUTOSTART: usize = 1018;
 const IDM_REFRESH: usize = 1020;
 const IDM_CHECK_UPDATES: usize = 1021;
@@ -441,7 +542,8 @@ pub enum TrayAction {
     OpenRobX,
     OpenRobXTab(u8),
     SetDongleLedOn(bool),
-    SetDongleModeFollowDpi,
+    SetDongleModeSolid,
+    SetDongleModeFollowDpi(bool),
     SetDongleModeBattery,
     SetMouseDpiStage(u8),
     SetMousePollingHz(u16),
@@ -1268,7 +1370,7 @@ impl WindowCtx {
                 let solid_chk = if rx_ok
                     && view.dongle_led_on
                     && !view.dongle_battery_mode
-                    && view.dongle_follow_dpi
+                    && !view.dongle_follow_dpi
                 {
                     MF_CHECKED
                 } else {
@@ -1284,20 +1386,36 @@ impl WindowCtx {
                 } else {
                     MF_UNCHECKED
                 };
+                let follow_chk = if rx_ok && view.dongle_follow_dpi {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
                 let solid_w = wide("Solid Mode");
                 let bat_w = wide("Battery Mode");
                 let off_w = wide("Off");
                 AppendMenuW(menu, MF_STRING | solid_chk | dis, IDM_LED_SOLID, solid_w.as_ptr());
                 AppendMenuW(menu, MF_STRING | bat_chk | dis, IDM_LED_BATTERY, bat_w.as_ptr());
                 AppendMenuW(menu, MF_STRING | off_chk | dis, IDM_LED_OFF, off_w.as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                let follow_w = wide("Match DPI Color (4K Receiver)");
+                AppendMenuW(
+                    menu,
+                    MF_STRING | follow_chk | dis,
+                    IDM_LED_FOLLOW_DPI,
+                    follow_w.as_ptr(),
+                );
             } else {
                 let na_lbl = wide("Unavailable");
                 AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_LED_SOLID, na_lbl.as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
 
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let ref_lbl = wide("Refresh Mouse");
             AppendMenuW(menu, MF_STRING, IDM_MOUSE_REFRESH, ref_lbl.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let quit_lbl = wide("Quit FirmX");
+            AppendMenuW(menu, MF_STRING, IDM_QUIT, quit_lbl.as_ptr());
 
             let mut pt: POINT = zeroed();
             GetCursorPos(&mut pt);
@@ -1318,9 +1436,13 @@ impl WindowCtx {
             match chosen {
                 IDM_MOUSE_OPEN => (self.on_action)(TrayAction::OpenMouse),
                 IDM_MOUSE_REFRESH => (self.on_action)(TrayAction::RefreshMouse),
-                IDM_LED_SOLID => (self.on_action)(TrayAction::SetDongleModeFollowDpi),
+                IDM_LED_SOLID => (self.on_action)(TrayAction::SetDongleModeSolid),
+                IDM_LED_FOLLOW_DPI => {
+                    (self.on_action)(TrayAction::SetDongleModeFollowDpi(!view.dongle_follow_dpi))
+                }
                 IDM_LED_BATTERY => (self.on_action)(TrayAction::SetDongleModeBattery),
                 IDM_LED_OFF => (self.on_action)(TrayAction::SetDongleLedOn(false)),
+                IDM_QUIT => (self.on_action)(TrayAction::Quit),
                 id if id >= IDM_MOUSE_DPI_BASE && id < IDM_MOUSE_DPI_BASE + 8 => {
                     let idx = (id - IDM_MOUSE_DPI_BASE) as u8;
                     (self.on_action)(TrayAction::SetMouseDpiStage(idx));
@@ -1752,6 +1874,23 @@ unsafe extern "system" fn tray_wnd_proc(
                     HK_VOL_DOWN => (ctx.on_action)(TrayAction::AdjustRenderVolume(-5)),
                     HK_SHOW_APP => (ctx.on_action)(TrayAction::ShowWindow),
                     _ => {}
+                }
+                return 0;
+            }
+            WM_QUERYENDSESSION_MSG => {
+                // Allow Windows Restart Manager / Inno Setup updates and logoff to close FirmX cleanly.
+                return 1;
+            }
+            WM_ENDSESSION_MSG => {
+                if wparam != 0 && !END_SESSION_QUIT_SENT.swap(true, Ordering::AcqRel) {
+                    (ctx.on_action)(TrayAction::Quit);
+                }
+                return 0;
+            }
+            WM_CLOSE_MSG => {
+                // Sent directly to the hidden tray window by installers / task shutdown (not the UI X button).
+                if !END_SESSION_QUIT_SENT.swap(true, Ordering::AcqRel) {
+                    (ctx.on_action)(TrayAction::Quit);
                 }
                 return 0;
             }

@@ -2197,10 +2197,14 @@ pub fn detect_eq_apo(render_guid: Option<&str>, capture_guid: Option<&str>) -> E
 
     let install_path = reg_install
         .map(PathBuf::from)
-        .filter(|p| p.exists())
+        .filter(|p| p.join("EqualizerAPO.dll").exists())
+        .or_else(|| {
+            let p = PathBuf::from(r"C:\Program Files\FirmX\engine");
+            p.join("EqualizerAPO.dll").exists().then_some(p)
+        })
         .or_else(|| {
             let p = PathBuf::from(r"C:\Program Files\EqualizerAPO");
-            p.exists().then_some(p)
+            p.join("EqualizerAPO.dll").exists().then_some(p)
         });
 
     if let Some(ip) = install_path {
@@ -2437,7 +2441,12 @@ fn ps_single_quote(s: &str) -> String {
 /// Authenticated Users Modify permissions on `config\firmx` and `config.txt`, attaches
 /// Equalizer APO directly to the given Render/Capture endpoints (handling both legacy
 /// `,5`/`,7` `REG_SZ` and Realtek UAD composite `,13`/`,15` `REG_MULTI_SZ`), and restarts
-/// `audiosrv` so RobX Audio Engine goes live immediately in one click.
+/// Builds the single elevated PowerShell script that deploys the minimal DLL-only
+/// Equalizer APO engine (`EqualizerAPO.dll`, `fftw3f.dll`, `sndfile.dll`, MSVC runtime)
+/// into `C:\Program Files\FirmX\engine` (zero GUI apps, zero Qt6, zero UpdateChecker,
+/// zero Start Menu clutter), removes any legacy standalone Equalizer APO install cleanly,
+/// grants read-execute ACLs on engine DLLs and Modify ACLs on `config\firmx`, attaches
+/// to all Render/Capture endpoints, and restarts `audiosrv`.
 pub fn build_robx_engine_install_script(
     installer_path: Option<&Path>,
     render_guids: &[String],
@@ -2700,66 +2709,98 @@ function Collect-AllAudioEndpointGuids($flow, $seedGuids) {{
 }}
 
 try {{
-    # 1. Resolve Equalizer APO install dir and run silent installer if missing.
-    # Setup.nsi unconditionally launches Configurator.exe / DeviceSelector.exe without IfSilent,
-    # so we launch with -PassThru, wait for EqualizerAPO.dll, then close that popup automatically.
-    $installDir = 'C:\Program Files\EqualizerAPO'
-    $regInst = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\EqualizerAPO' -Name 'InstallPath' -ErrorAction SilentlyContinue).InstallPath
-    if ($regInst -and (Test-Path $regInst)) {{ $installDir = $regInst }}
-    $apoDll = Join-Path $installDir 'EqualizerAPO.dll'
+    # 1. Deploy minimal DLL-only Equalizer APO engine (GPLv2) into C:\Program Files\FirmX\engine
+    #    with zero GUI apps (no Editor, DeviceSelector, Benchmark, UpdateChecker, or Qt6 DLLs).
+    $engineDir = 'C:\Program Files\FirmX\engine'
+    $engineCfg = Join-Path $engineDir 'config'
+    $engineDll = Join-Path $engineDir 'EqualizerAPO.dll'
+    $legacyDir = 'C:\Program Files\EqualizerAPO'
+    $coreDlls = @('EqualizerAPO.dll', 'fftw3f.dll', 'sndfile.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+    $haveCoreInEngine = (Test-Path $engineDll) -and (-not ($coreDlls | Where-Object {{ -not (Test-Path (Join-Path $engineDir $_)) }}))
 
-    if ($installerPath -and -not (Test-Path $apoDll)) {{
-        if (-not (Test-Path $installerPath)) {{
-            Write-ErrAndExit 'Downloaded installer file was missing before execution.' 2
-        }}
-        $proc = Start-Process -FilePath $installerPath -ArgumentList '/S' -PassThru
-        $deadline = (Get-Date).AddSeconds(45)
-        while ((Get-Date) -lt $deadline) {{
-            $regNow = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\EqualizerAPO' -Name 'InstallPath' -ErrorAction SilentlyContinue).InstallPath
-            if ($regNow -and (Test-Path $regNow)) {{
-                $installDir = $regNow
-                $apoDll = Join-Path $installDir 'EqualizerAPO.dll'
+    if (-not $haveCoreInEngine) {{
+        New-Item -Path $engineDir -ItemType Directory -Force | Out-Null
+        if (Test-Path (Join-Path $legacyDir 'EqualizerAPO.dll')) {{
+            foreach ($dll in $coreDlls) {{
+                $src = Join-Path $legacyDir $dll
+                if (Test-Path $src) {{ Copy-Item -Path $src -Destination (Join-Path $engineDir $dll) -Force }}
             }}
-            $selector = Get-Process | Where-Object {{ $_.ProcessName -match '^(Configurator|DeviceSelector)$' }}
-            if ((Test-Path $apoDll) -and ($proc.HasExited -or $selector)) {{
-                Start-Sleep -Milliseconds 600
-                break
+        }} elseif ($installerPath -and (Test-Path $installerPath)) {{
+            # NSIS /D= must be unquoted and last; use space-free staging path under ProgramData.
+            $stageDir = Join-Path $env:ProgramData 'FirmX\eqapo_stage'
+            if (Test-Path $stageDir) {{ Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue }}
+            New-Item -Path $stageDir -ItemType Directory -Force | Out-Null
+            $proc = Start-Process -FilePath $installerPath -ArgumentList "/S /D=$stageDir" -PassThru
+            $deadline = (Get-Date).AddSeconds(45)
+            while ((Get-Date) -lt $deadline) {{
+                $selector = Get-Process | Where-Object {{ $_.ProcessName -match '^(Configurator|DeviceSelector)$' }}
+                if ((Test-Path (Join-Path $stageDir 'EqualizerAPO.dll')) -and ($proc.HasExited -or $selector)) {{
+                    Start-Sleep -Milliseconds 600
+                    break
+                }}
+                if ($proc.HasExited -and -not (Test-Path (Join-Path $stageDir 'EqualizerAPO.dll'))) {{
+                    Start-Sleep -Milliseconds 400
+                    break
+                }}
+                Start-Sleep -Milliseconds 250
             }}
-            if ($proc.HasExited -and -not (Test-Path $apoDll)) {{
-                Start-Sleep -Milliseconds 400
-                break
+            Get-Process | Where-Object {{ $_.ProcessName -match '^(Configurator|DeviceSelector)$' }} | Stop-Process -Force -ErrorAction SilentlyContinue
+            if (-not $proc.HasExited) {{
+                if (-not $proc.WaitForExit(5000)) {{
+                    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                }}
             }}
-            Start-Sleep -Milliseconds 250
-        }}
-        Get-Process | Where-Object {{ $_.ProcessName -match '^(Configurator|DeviceSelector)$' }} | Stop-Process -Force -ErrorAction SilentlyContinue
-        if (-not $proc.HasExited) {{
-            if (-not $proc.WaitForExit(5000)) {{
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            foreach ($dll in $coreDlls) {{
+                $src = Join-Path $stageDir $dll
+                if (Test-Path $src) {{ Copy-Item -Path $src -Destination (Join-Path $engineDir $dll) -Force }}
             }}
+            $stageUninst = Join-Path $stageDir 'Uninstall.exe'
+            if (Test-Path $stageUninst) {{
+                $up = Start-Process -FilePath $stageUninst -ArgumentList '/S' -PassThru -WindowStyle Hidden
+                if (-not $up.WaitForExit(15000)) {{ Stop-Process -Id $up.Id -Force -ErrorAction SilentlyContinue }}
+            }}
+            Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }} else {{
+            Write-ErrAndExit 'RobX Audio Engine DLL installer was not found.' 2
         }}
-        if (-not (Test-Path $apoDll)) {{
-            Write-ErrAndExit 'Equalizer APO installation did not produce EqualizerAPO.dll.' 3
-        }}
-        Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/s', $apoDll) -Wait -WindowStyle Hidden
     }}
 
-    if (-not (Test-Path $apoDll)) {{
-        Write-ErrAndExit 'Equalizer APO is not installed on this PC yet.' 4
+    if (-not (Test-Path $engineDll)) {{
+        Write-ErrAndExit 'Could not deploy EqualizerAPO.dll into C:\Program Files\FirmX\engine.' 3
     }}
+
+    # Remove any legacy standalone Equalizer APO GUI install cleanly so only the DLL engine remains
+    if (Test-Path (Join-Path $legacyDir 'Uninstall.exe')) {{
+        Stop-Service -Name audiosrv -Force -ErrorAction SilentlyContinue
+        $lu = Start-Process -FilePath (Join-Path $legacyDir 'Uninstall.exe') -ArgumentList '/S' -PassThru -WindowStyle Hidden
+        if (-not $lu.WaitForExit(15000)) {{ Stop-Process -Id $lu.Id -Force -ErrorAction SilentlyContinue }}
+    }}
+    if (Test-Path $legacyDir) {{
+        Remove-Item -Path $legacyDir -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+
+    $installDir = $engineDir
+    $apoDll = $engineDll
+    $apoKey = 'HKLM:\SOFTWARE\EqualizerAPO'
+    if (-not (Test-Path $apoKey)) {{ New-Item -Path $apoKey -Force | Out-Null }}
+    New-ItemProperty -Path $apoKey -Name 'InstallPath' -PropertyType String -Value $engineDir -Force | Out-Null
+    New-ItemProperty -Path $apoKey -Name 'ConfigPath' -PropertyType String -Value $engineCfg -Force | Out-Null
+    New-ItemProperty -Path $apoKey -Name 'EnableTrace' -PropertyType String -Value 'false' -Force | Out-Null
+    Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/s', $apoDll) -Wait -WindowStyle Hidden
 
     # 2. Ensure Windows allows user-mode APO processing (DisableProtectedAudioDG = 1)
     $audioKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio'
     if (-not (Test-Path $audioKey)) {{ New-Item -Path $audioKey -Force | Out-Null }}
     New-ItemProperty -Path $audioKey -Name 'DisableProtectedAudioDG' -PropertyType DWord -Value 1 -Force | Out-Null
 
-    # 3. Grant Authenticated Users (*S-1-5-11) Modify access on config\firmx and config.txt
-    # so live RobX DSP updates never prompt for Administrator again.
-    $regCfg = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\EqualizerAPO' -Name 'ConfigPath' -ErrorAction SilentlyContinue).ConfigPath
-    $cfgDir = if ($regCfg -and (Test-Path $regCfg)) {{ $regCfg }} else {{ Join-Path $installDir 'config' }}
+    # 3. Keep engine DLLs read-execute for audiodg.exe / AppContainer, and grant Authenticated
+    #    Users (*S-1-5-11) Modify access ONLY on config\firmx and config.txt (zero future UAC prompts).
+    $cfgDir = $engineCfg
     $firmxDir = Join-Path $cfgDir 'firmx'
     $mainCfg = Join-Path $cfgDir 'config.txt'
     if (-not (Test-Path $firmxDir)) {{ New-Item -Path $firmxDir -ItemType Directory -Force | Out-Null }}
     if (-not (Test-Path $mainCfg)) {{ Set-Content -Path $mainCfg -Value '' -Encoding ASCII -NoNewline }}
+    & icacls $engineDir /grant '*S-1-5-19:(OI)(CI)RX' /grant '*S-1-1-0:(OI)(CI)RX' /grant '*S-1-15-2-1:(OI)(CI)RX' /C /Q | Out-Null
     & icacls $firmxDir /grant '*S-1-5-11:(OI)(CI)M' /T /C /Q | Out-Null
     & icacls $mainCfg /grant '*S-1-5-11:M' /C /Q | Out-Null
     $pdDir = Join-Path $env:ProgramData 'FirmX'
@@ -2780,6 +2821,31 @@ try {{
     }}
     if ($allRenderGuids.Count -gt 0 -and $renderAttached -eq 0) {{
         Write-ErrAndExit 'Could not attach Equalizer APO to any playback device.' 5
+    }}
+
+    # 4b. Silence & disable Equalizer APO's broken UpdateChecker logon task (SourceForge returns
+    # HTTP 204 No Content for v1.4.2, causing Qt QJsonParseError "illegal value" on startup).
+    try {{
+        $ucKey = 'HKCU:\Software\EqualizerAPO\Update Checker'
+        if (-not (Test-Path $ucKey)) {{ New-Item -Path $ucKey -Force | Out-Null }}
+        New-ItemProperty -Path $ucKey -Name 'hideFailureMessage' -PropertyType String -Value 'true' -Force | Out-Null
+    }} catch {{}}
+    try {{
+        Disable-ScheduledTask -TaskName 'EqualizerAPOUpdateChecker' -ErrorAction SilentlyContinue | Out-Null
+    }} catch {{}}
+    try {{
+        & schtasks /Change /TN 'EqualizerAPOUpdateChecker' /DISABLE 2>$null | Out-Null
+    }} catch {{}}
+    # Remove redundant Equalizer APO Start Menu shortcuts so it stops cluttering Windows Search
+    # while leaving the audio engine DLL, config, and uninstaller fully intact & transparent.
+    foreach ($smRoot in @(
+        (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),
+        (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs')
+    )) {{
+        if ($smRoot -and (Test-Path $smRoot)) {{
+            Get-ChildItem -Path $smRoot -Directory -Filter 'Equalizer APO*' -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        }}
     }}
 
     # 5. Restart Windows Audio service so the new APO hooks load immediately
@@ -3207,6 +3273,13 @@ mod tests {
         assert!(script.contains("Collect-AllAudioEndpointGuids"));
         assert!(script.contains("BTHENUM"));
         assert!(script.contains("$mfxKey"));
+        assert!(script.contains("EqualizerAPOUpdateChecker"));
+        assert!(script.contains("hideFailureMessage"));
+        assert!(script.contains("Equalizer APO*"));
+        assert!(script.contains(r"C:\Program Files\FirmX\engine"));
+        assert!(script.contains("fftw3f.dll"));
+        assert!(script.contains("sndfile.dll"));
+        assert!(script.contains("regsvr32.exe"));
 
         // Verify Bluetooth SFX/EFX fallback emits Stage: pre-mix cleanly
         let bt_txt = generate_eq_apo_txt_with_stage(

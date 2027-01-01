@@ -59,6 +59,7 @@ fn build_app_icon() -> egui::IconData {
 
 fn main() -> eframe::Result<()> {
     install_panic_logger();
+    tray::init_windows_app_identity();
 
     let _guard = match tray::acquire_single_instance() {
         Some(g) => g,

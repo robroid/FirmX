@@ -210,6 +210,7 @@ pub enum UiCommand {
     /// Re-syncs the 4K receiver back to the live Battery tier color.
     ResumeDongleBatteryMode,
     /// Switches back to Battery mode preserving the user's saved tier colors & brightness.
+    EnableDongleSolidMode,
     EnableDongleBatteryMode,
     ApplyDongleBatteryMode {
         colors: [[u8; 3]; 3],
@@ -1710,6 +1711,21 @@ impl WorkerState {
                 self.sync_battery_dongle_led(true);
             }
 
+            UiCommand::EnableDongleSolidMode => {
+                if !self.snap.has_4k_dongle_present {
+                    self.toast("Receiver light is only available on the 4K receiver.", false);
+                    return;
+                }
+                self.set_battery_mode_flag(false);
+                self.set_follow_dpi_flag(false);
+                let target = if self.last_nonzero_rgb == [0, 0, 0] {
+                    FACTORY_WHITE_RGB
+                } else {
+                    self.last_nonzero_rgb
+                };
+                self.apply_dongle_color(target, false, true);
+            }
+
             UiCommand::EnableDongleBatteryMode => {
                 let colors = self.settings.dongle_battery_colors;
                 let brightness_pct = self.settings.dongle_battery_brightness_pct;
@@ -2315,7 +2331,7 @@ impl WorkerState {
         for chunk in 0..(0xC0 / 8) {
             raw.extend_from_slice(&self.read_flash((chunk * 8) as u16, 8)?);
         }
-        let dir = locate_project_dir().join("backups");
+        let dir = user_data_dir().join("backups");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2575,11 +2591,11 @@ fn resolve_profile_polling_hz(
 static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn settings_file_path() -> PathBuf {
-    locate_project_dir().join("settings.json")
+    user_data_dir().join("settings.json")
 }
 
 pub(crate) fn crash_log_path() -> PathBuf {
-    locate_project_dir().join("crash.log")
+    user_data_dir().join("crash.log")
 }
 
 fn load_app_settings_unlocked() -> AppSettings {
@@ -2631,6 +2647,60 @@ pub(crate) fn save_headset_settings(hs: &crate::audio_dsp::HeadsetSettings) {
     if let Ok(json) = serde_json::to_string_pretty(&disk) {
         let _ = std::fs::write(settings_file_path(), json);
     }
+}
+
+fn resolve_dev_repo_dir(exe: &std::path::Path) -> Option<PathBuf> {
+    for ancestor in exe.ancestors().skip(1).take(3) {
+        if ancestor.join("Cargo.toml").exists() && ancestor.join("fix_usb_disconnects.ps1").exists()
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Returns a writable per-user directory for `settings.json`, `crash.log`, and `backups\`
+/// so installing `FirmX.exe` into read-only `C:\Program Files\FirmX\` never fails writes.
+/// Preserves the repo folder during local dev runs and migrates legacy `settings.json` once.
+fn user_data_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dev_dir) = resolve_dev_repo_dir(&exe) {
+            return dev_dir;
+        }
+    }
+    let dir = std::env::var_os("APPDATA")
+        .map(|p| PathBuf::from(p).join("FirmX"))
+        .unwrap_or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|p| PathBuf::from(p).join("FirmX"))
+                .unwrap_or_else(locate_project_dir)
+        });
+    let _ = std::fs::create_dir_all(&dir);
+    let dst = dir.join("settings.json");
+    if !dst.exists() {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                candidates.push(parent.join("settings.json"));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("FirmX")
+                    .join("settings.json"),
+            );
+        }
+        for src in candidates {
+            if src != dst && src.exists() {
+                if std::fs::copy(&src, &dst).is_ok() {
+                    break;
+                }
+            }
+        }
+    }
+    dir
 }
 
 fn locate_project_dir() -> PathBuf {

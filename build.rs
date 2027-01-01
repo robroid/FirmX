@@ -46,7 +46,7 @@ fn main() {
         return;
     }
 
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.0".to_string());
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.1".to_string());
     let parts: Vec<u32> = ver
         .split('.')
         .filter_map(|p| p.parse::<u32>().ok())

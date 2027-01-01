@@ -31,17 +31,18 @@ basically i am adding gear as it actually sits on my desk instead of pretending 
 
 ### robx audio engine & fantech studio pro whg03p
 - **two dsp engines**: switch between **robx engine** and **boom3d engine** right in the app or from the tray menu.
-- **rob3d virtual 7.1 spatializer**: virtual 7.1 surround modes (studio 2.0, tactical 7.1, nearfield 7.1, cinema 7.1), speaker test sweeps and individual channel pings, muteable speakers, spatial width, diffused ambience, sub bass punch, dual band fidelity exciter, night mode drc, balance, and a safety limiter, you know the drill.
+- **rob3d virtual 7.1 spatializer**: virtual 7.1 surround modes (studio 2.0, tactical 7.1, nearfield 7.1, cinema 7.1), speaker test sweeps and individual channel pings, muteable speakers, detent rail effect sliders with clickable `%` boxes so you can just type numbers instead of pixel hunting, spatial width, diffused ambience, sub bass punch, dual band fidelity exciter, night mode drc, balance, and a safety limiter, you know the drill.
 - **10 band parametric equalizer**: live click free 32 hz to 16 khz sliders with preamp, presets (studio flat, robroidx, robroid, fps footsteps, warm music, cinema, vocal, custom), and saveable custom eq profiles.
 - **mic studio**: 80 hz rumble filter, 4 band adaptive spectral enc noise cancellation, voice clarity leveling, low latency wasapi sidetone, and 11 live mic effects / voice changers (normal, announcer, radio, deep, monster, kid, minion, female, male, electro, magic) powered by spectral pitch shifting.
 - **app mixer**: per app volume mixer right inside FirmX with real app icons pulled from the executables, plus quick output device switching.
-- **engine setup & safety**: detects equalizer apo installation, attaches/deploys `robx_dsp.dll` automatically, warns if a conflicting boom 3d virtual driver is still hanging around, and plays clean volume feedback sounds.
+- **engine setup & safety**: deploys a trimmed down dll only equalizer apo (gplv2) hook engine into `C:\Program Files\FirmX\engine` (no extra gui bloat, no update checker popup, no start menu junk), attaches your devices automatically, warns if a conflicting boom 3d virtual driver is still hanging around, and plays clean volume feedback sounds.
 
 ### system tray, updates, and quality of life
 - dynamic battery percentage tray icon with exact voltage tooltip, charging and low battery animations, low battery warning notifications, and a test alert button.
-- beefed up right click tray menu to jump straight to mouse or robx tabs, switch mouse dpi stage and polling rate, toggle 4k receiver light, toggle robx master/eq/mic mute/headset mute, pick dsp engine, cycle surround modes, switch output devices and eq profiles, check for updates, toggle start with windows, or quit.
+- beefed up right click tray menu to jump straight to mouse or robx tabs, switch mouse dpi stage and polling rate, toggle 4k receiver solid mode, match dpi color, battery mode, or off, toggle robx master/eq/mic mute/headset mute, pick dsp engine, cycle surround modes, switch output devices and eq profiles, check for updates, toggle start with windows, or quit straight from either tray icon.
 - built in about modal with firmware versions, direct github link, and a github releases update checker with a tiny indicator dot when a newer version drops.
-- single instance guard, panic crash logger, dark obsidian titlebar so it never flashes blinding white, and proper overlapped hid cancellation so unplugging stuff does not blow up the stack.
+- single instance guard, panic crash logger, proper windows app identity (`FirmX.App`) and clean installer shutdown handling, dark obsidian titlebar so it never flashes blinding white, and proper overlapped hid cancellation so unplugging stuff does not blow up the stack.
+- installs cleanly into `C:\Program Files\FirmX` on 64 bit windows while saving `settings.json`, `crash.log`, and `backups\` inside `%APPDATA%\FirmX` (auto migrating older per user settings), and cleanly unhooks/removes the dll only engine on uninstall.
 
 ## building it yourself
 
@@ -89,5 +90,6 @@ it disables hub power saving for usb hubs and ajazz interfaces and turns off usb
 
 - dangerous opcodes like factory reset (`0x09`) and dfu bootloader update mode (`0x0d`) are intentionally left out so nobody accidentally bricks their mouse.
 - please do not stream nonstop rgb animations to the 4k dongle unless you really enjoy flash wear and tiny mouse stutters.
-- local files like `settings.json`, `target/`, `dist/`, `backups/`, and `docs/` are gitignored so your personal mess stays on your pc.
+- equalizer apo engine files are deployed as dll only under `C:\Program Files\FirmX\engine` when you enable robx audio engine, and uninstalling FirmX detaches the audio hooks and cleans it up.
+- local files like `settings.json`, `target/`, `dist/`, `backups/`, and `docs/` are gitignored so your personal mess stays on your pc. (installed copies keep your settings, logs, and backups in `%APPDATA%\FirmX`.)
 - this is a hobby project built for my own desk setup, so use it at your own risk, have fun, and enjoy FirmX.

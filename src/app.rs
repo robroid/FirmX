@@ -368,10 +368,15 @@ impl FirmXApp {
                         let _ = tx.send(UiCommand::SetDonglePower(on));
                     }
                 }
-                TrayAction::SetDongleModeFollowDpi => {
+                TrayAction::SetDongleModeSolid => {
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::EnableDongleSolidMode);
+                    }
+                }
+                TrayAction::SetDongleModeFollowDpi(enabled) => {
                     if let Some(tx) = cb_cmd.get() {
                         let _ = tx.send(UiCommand::SetDongleFollowDpi {
-                            enabled: true,
+                            enabled,
                             brightness_pct: 0,
                         });
                     }
