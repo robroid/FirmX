@@ -2212,8 +2212,22 @@ pub fn detect_eq_apo(render_guid: Option<&str>, capture_guid: Option<&str>) -> E
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .unwrap_or_else(|| ip.join("config"));
-        st.installed = true;
-        st.config_active = cfg.join("firmx").join("firmx_whg03p.txt").exists();
+        let expected_dll = ip.join("EqualizerAPO.dll");
+        let com_pre = read_reg_sz_hklm(
+            &format!("SOFTWARE\\Classes\\CLSID\\{EQ_APO_PRE_MIX_CLSID}\\InprocServer32"),
+            "",
+        );
+        let com_post = read_reg_sz_hklm(
+            &format!("SOFTWARE\\Classes\\CLSID\\{EQ_APO_POST_MIX_CLSID}\\InprocServer32"),
+            "",
+        );
+        let com_ok = [com_pre, com_post].into_iter().all(|p| {
+            p.as_deref()
+                .map(|s| s.eq_ignore_ascii_case(&expected_dll.to_string_lossy()) && Path::new(s).exists())
+                .unwrap_or(false)
+        });
+        st.installed = com_ok;
+        st.config_active = com_ok && cfg.join("firmx").join("firmx_whg03p.txt").exists();
         st.dsp_dll_deployed = find_deployed_robx_dll(&cfg.join("firmx")).is_some();
         st.install_path = Some(ip);
         st.config_path = Some(cfg);
@@ -2774,6 +2788,14 @@ try {{
         Stop-Service -Name audiosrv -Force -ErrorAction SilentlyContinue
         $lu = Start-Process -FilePath (Join-Path $legacyDir 'Uninstall.exe') -ArgumentList '/S' -PassThru -WindowStyle Hidden
         if (-not $lu.WaitForExit(15000)) {{ Stop-Process -Id $lu.Id -Force -ErrorAction SilentlyContinue }}
+        # NSIS Uninstall.exe spawns an async child (Au_.exe / Un_.exe) before exiting; wait for it to finish
+        # so it cannot overwrite or remove our new COM InprocServer32 keys afterward.
+        $nsDeadline = (Get-Date).AddSeconds(12)
+        while ((Get-Date) -lt $nsDeadline) {{
+            $child = Get-Process | Where-Object {{ $_.ProcessName -match '^(Au_|Un_)' }}
+            if (-not $child) {{ break }}
+            Start-Sleep -Milliseconds 250
+        }}
     }}
     if (Test-Path $legacyDir) {{
         Remove-Item -Path $legacyDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -2787,6 +2809,18 @@ try {{
     New-ItemProperty -Path $apoKey -Name 'ConfigPath' -PropertyType String -Value $engineCfg -Force | Out-Null
     New-ItemProperty -Path $apoKey -Name 'EnableTrace' -PropertyType String -Value 'false' -Force | Out-Null
     Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/s', $apoDll) -Wait -WindowStyle Hidden
+    # Explicitly point both COM InprocServer32 entries directly to C:\Program Files\FirmX\engine\EqualizerAPO.dll
+    # (prevents stale registrations pointing to a deleted legacy C:\Program Files\EqualizerAPO path).
+    foreach ($clsid in @($preMix, $postMix)) {{
+        $inproc = "HKLM:\SOFTWARE\Classes\CLSID\$clsid\InprocServer32"
+        if (-not (Test-Path $inproc)) {{ New-Item -Path $inproc -Force | Out-Null }}
+        Set-ItemProperty -Path $inproc -Name '(default)' -Value $apoDll -Force
+        Set-ItemProperty -Path $inproc -Name 'ThreadingModel' -Value 'Both' -Force
+        $actual = (Get-ItemProperty -Path $inproc -ErrorAction SilentlyContinue).'(default)'
+        if (-not $actual -or ($actual -ine $apoDll)) {{
+            Write-ErrAndExit "Failed to register COM InprocServer32 for $clsid -> $apoDll" 7
+        }}
+    }}
 
     # 2. Ensure Windows allows user-mode APO processing (DisableProtectedAudioDG = 1)
     $audioKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio'
@@ -3280,6 +3314,7 @@ mod tests {
         assert!(script.contains("fftw3f.dll"));
         assert!(script.contains("sndfile.dll"));
         assert!(script.contains("regsvr32.exe"));
+        assert!(script.contains("InprocServer32"));
 
         // Verify Bluetooth SFX/EFX fallback emits Stage: pre-mix cleanly
         let bt_txt = generate_eq_apo_txt_with_stage(

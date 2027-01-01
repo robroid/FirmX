@@ -243,6 +243,7 @@ pub enum UiCommand {
         stages: [crate::protocol::DpiStage; 6],
         quiet: bool,
     },
+    SetMouseLedMode(DpiLedMode),
     ApplyDpiLed {
         mode: DpiLedMode,
         brightness: u8,
@@ -421,6 +422,7 @@ impl WorkerState {
             v.dongle_follow_dpi = self.snap.dongle_follow_dpi;
             v.supports_4k_polling = self.snap.connection_kind.supports_high_polling();
             if let Some(cfg) = self.snap.config.as_ref() {
+                v.mouse_led_mode = cfg.dpi_led_mode as u8;
                 v.polling_hz = cfg.polling_hz;
                 v.dpi_active = cfg.dpi_active;
                 let cnt = cfg.dpi_count.clamp(1, 6) as usize;
@@ -436,6 +438,7 @@ impl WorkerState {
                     })
                     .collect();
             } else {
+                v.mouse_led_mode = 0;
                 v.polling_hz = 0;
                 v.dpi_active = 0;
                 v.dpi_stages.clear();
@@ -2073,6 +2076,21 @@ impl WorkerState {
                     }
                     Err(e) => self.toast(e, true),
                 }
+            }
+
+            UiCommand::SetMouseLedMode(mode) => {
+                let (brightness, speed) = self
+                    .snap
+                    .config
+                    .as_ref()
+                    .map(|c| (c.dpi_led_brightness, c.dpi_led_speed))
+                    .unwrap_or((255, 3));
+                self.handle_command(UiCommand::ApplyDpiLed {
+                    mode,
+                    brightness,
+                    speed,
+                    quiet: false,
+                });
             }
 
             UiCommand::ApplyDpiLed {

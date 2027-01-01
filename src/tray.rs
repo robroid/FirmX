@@ -470,6 +470,10 @@ const IDM_REFRESH: usize = 1020;
 const IDM_CHECK_UPDATES: usize = 1021;
 const IDM_MOUSE_OPEN: usize = 1023;
 const IDM_MOUSE_REFRESH: usize = 1024;
+const IDM_MOUSE_LED_SEC_HDR: usize = 1030;
+const IDM_MOUSE_LED_SOLID: usize = 1031;
+const IDM_MOUSE_LED_BLINK: usize = 1032;
+const IDM_MOUSE_LED_OFF: usize = 1033;
 const IDM_MOUSE_DPI_BASE: usize = 1300;
 const IDM_MOUSE_POLL_BASE: usize = 1320;
 const IDM_MOUSE_SEC_HDR: usize = 1340;
@@ -500,6 +504,8 @@ pub struct TrayView {
     pub dongle_led_on: bool,
     pub dongle_battery_mode: bool,
     pub dongle_follow_dpi: bool,
+    /// `0 = Off`, `1 = Solid (Fixed)`, `2 = Blink (Flicker)`
+    pub mouse_led_mode: u8,
     pub dpi_active: u8,
     /// `(label, is_active)` for each enabled DPI stage
     pub dpi_stages: Vec<(String, bool)>,
@@ -545,6 +551,7 @@ pub enum TrayAction {
     SetDongleModeSolid,
     SetDongleModeFollowDpi(bool),
     SetDongleModeBattery,
+    SetMouseLedMode(u8),
     SetMouseDpiStage(u8),
     SetMousePollingHz(u16),
     ToggleHeadsetMute,
@@ -1361,17 +1368,42 @@ impl WindowCtx {
 
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
+            // Section: MOUSE LIGHT
+            let sec_mouse = wide("MOUSE LIGHT");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MOUSE_LED_SEC_HDR, sec_mouse.as_ptr());
+            let m_dis = if view.mouse_online { 0 } else { MF_GRAYED };
+            let m_solid_chk = if view.mouse_online && view.mouse_led_mode == 1 {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let m_blink_chk = if view.mouse_online && view.mouse_led_mode == 2 {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let m_off_chk = if view.mouse_online && view.mouse_led_mode == 0 {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let ms_w = wide("Solid Mode");
+            let mb_w = wide("Blink Mode");
+            let mo_w = wide("Off");
+            AppendMenuW(menu, MF_STRING | m_solid_chk | m_dis, IDM_MOUSE_LED_SOLID, ms_w.as_ptr());
+            AppendMenuW(menu, MF_STRING | m_blink_chk | m_dis, IDM_MOUSE_LED_BLINK, mb_w.as_ptr());
+            AppendMenuW(menu, MF_STRING | m_off_chk | m_dis, IDM_MOUSE_LED_OFF, mo_w.as_ptr());
+
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
             // Section: 4K RECEIVER LIGHT
             let sec_rx = wide("4K RECEIVER LIGHT");
             AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_MOUSE_SEC_HDR, sec_rx.as_ptr());
             let rx_ok = view.receiver_connected && view.has_receiver_led && !view.charging;
             if view.has_receiver_led {
                 let dis = if rx_ok { 0 } else { MF_GRAYED };
-                let solid_chk = if rx_ok
-                    && view.dongle_led_on
-                    && !view.dongle_battery_mode
-                    && !view.dongle_follow_dpi
-                {
+                let solid_active = rx_ok && view.dongle_led_on && !view.dongle_battery_mode;
+                let solid_chk = if solid_active {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -1386,7 +1418,8 @@ impl WindowCtx {
                 } else {
                     MF_UNCHECKED
                 };
-                let follow_chk = if rx_ok && view.dongle_follow_dpi {
+                let follow_dis = if solid_active { 0 } else { MF_GRAYED };
+                let follow_chk = if solid_active && view.dongle_follow_dpi {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -1394,23 +1427,22 @@ impl WindowCtx {
                 let solid_w = wide("Solid Mode");
                 let bat_w = wide("Battery Mode");
                 let off_w = wide("Off");
+                let follow_w = wide("Match DPI Color");
                 AppendMenuW(menu, MF_STRING | solid_chk | dis, IDM_LED_SOLID, solid_w.as_ptr());
                 AppendMenuW(menu, MF_STRING | bat_chk | dis, IDM_LED_BATTERY, bat_w.as_ptr());
                 AppendMenuW(menu, MF_STRING | off_chk | dis, IDM_LED_OFF, off_w.as_ptr());
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                let follow_w = wide("Match DPI Color (4K Receiver)");
                 AppendMenuW(
                     menu,
-                    MF_STRING | follow_chk | dis,
+                    MF_STRING | follow_chk | follow_dis,
                     IDM_LED_FOLLOW_DPI,
                     follow_w.as_ptr(),
                 );
             } else {
                 let na_lbl = wide("Unavailable");
                 AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_LED_SOLID, na_lbl.as_ptr());
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
 
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let ref_lbl = wide("Refresh Mouse");
             AppendMenuW(menu, MF_STRING, IDM_MOUSE_REFRESH, ref_lbl.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1436,6 +1468,9 @@ impl WindowCtx {
             match chosen {
                 IDM_MOUSE_OPEN => (self.on_action)(TrayAction::OpenMouse),
                 IDM_MOUSE_REFRESH => (self.on_action)(TrayAction::RefreshMouse),
+                IDM_MOUSE_LED_SOLID => (self.on_action)(TrayAction::SetMouseLedMode(1)),
+                IDM_MOUSE_LED_BLINK => (self.on_action)(TrayAction::SetMouseLedMode(2)),
+                IDM_MOUSE_LED_OFF => (self.on_action)(TrayAction::SetMouseLedMode(0)),
                 IDM_LED_SOLID => (self.on_action)(TrayAction::SetDongleModeSolid),
                 IDM_LED_FOLLOW_DPI => {
                     (self.on_action)(TrayAction::SetDongleModeFollowDpi(!view.dongle_follow_dpi))

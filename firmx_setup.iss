@@ -15,6 +15,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} v{#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+UninstallDisplayName={#MyAppName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 DefaultDirName={autopf}\FirmX
@@ -83,24 +84,78 @@ begin
   end;
 end;
 
+function RemoveLegacyPerUserInstall(): Boolean;
+var
+  LegacyKey, LegacyDir, LegacyUninst, LegacySettings, DataDir, NewSettings: String;
+  ResultCode: Integer;
+begin
+  Result := False;
+  LegacyKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E5F24B1-4F29-4B1C-9E3A-7710A6B4D108}_is1';
+  LegacyDir := ExpandConstant('{localappdata}\Programs\FirmX');
+  if DirExists(LegacyDir) or RegKeyExists(HKEY_CURRENT_USER, LegacyKey) then
+    Result := True;
+
+  // 1. Preserve existing settings BEFORE uninstalling the legacy per-user build
+  LegacySettings := AddBackslash(LegacyDir) + 'settings.json';
+  DataDir := ExpandConstant('{userappdata}\FirmX');
+  NewSettings := AddBackslash(DataDir) + 'settings.json';
+  if FileExists(LegacySettings) and (not FileExists(NewSettings)) then
+  begin
+    ForceDirectories(DataDir);
+    FileCopy(LegacySettings, NewSettings, False);
+  end;
+
+  // 2. Run legacy v1.0.0/v1.1.0 per-user uninstaller BEFORE writing new shortcuts/Run keys
+  //    so the old uninstaller can never delete v1.1.1's fresh Start Menu or startup entries.
+  LegacyUninst := AddBackslash(LegacyDir) + 'unins000.exe';
+  if FileExists(LegacyUninst) then
+  begin
+    Exec(
+      LegacyUninst,
+      '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART',
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    );
+  end;
+
+  // 3. Remove any leftover legacy folder or orphaned HKCU Installed Apps entry
+  if DirExists(LegacyDir) then
+    DelTree(LegacyDir, True, True, True);
+  if RegKeyExists(HKEY_CURRENT_USER, LegacyKey) then
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, LegacyKey);
+end;
+
+function RobxEngineComReady(): Boolean;
+var
+  PreDll, PostDll, Expected: String;
+begin
+  Result := False;
+  Expected := ExpandConstant('{app}\engine\EqualizerAPO.dll');
+  if not FileExists(Expected) then
+    Exit;
+  if RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Classes\CLSID\{EACD2258-FCAC-4FF4-B36D-419E924A6D79}\InprocServer32', '', PreDll) and
+     RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Classes\CLSID\{EC1CC9CE-FAED-4822-828A-82A81A6F018F}\InprocServer32', '', PostDll) then
+  begin
+    Result := (CompareText(PreDll, Expected) = 0) and (CompareText(PostDll, Expected) = 0);
+  end;
+end;
+
+var
+  UpgradedFromLegacy: Boolean;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
   HasEqApo: Boolean;
-  LegacySettings, DataDir, NewSettings: String;
 begin
-  if CurStep = ssPostInstall then
+  if CurStep = ssInstall then
   begin
-    // Preserve existing settings when migrating from legacy per-user %LOCALAPPDATA%\Programs\FirmX
-    LegacySettings := ExpandConstant('{localappdata}\Programs\FirmX\settings.json');
-    DataDir := ExpandConstant('{userappdata}\FirmX');
-    NewSettings := AddBackslash(DataDir) + 'settings.json';
-    if FileExists(LegacySettings) and (not FileExists(NewSettings)) then
-    begin
-      ForceDirectories(DataDir);
-      FileCopy(LegacySettings, NewSettings, False);
-    end;
-
+    UpgradedFromLegacy := RemoveLegacyPerUserInstall();
+  end
+  else if CurStep = ssPostInstall then
+  begin
     HasEqApo := RegKeyExists(HKEY_LOCAL_MACHINE, 'SOFTWARE\EqualizerAPO') or
                 FileExists(ExpandConstant('{commonpf}\EqualizerAPO\UpdateChecker.exe'));
     if HasEqApo then
@@ -127,6 +182,18 @@ begin
       // (keeps the audio engine DLL, config, and uninstaller intact & transparent).
       RemoveEqApoStartMenuFolders(ExpandConstant('{userprograms}'));
       RemoveEqApoStartMenuFolders(ExpandConstant('{commonprograms}'));
+    end;
+
+    if (not WizardSilent) and (UpgradedFromLegacy or HasEqApo) and (not RobxEngineComReady()) then
+    begin
+      MsgBox(
+        'One quick step to finish upgrading RobX Audio Engine:' + #13#10 + #13#10 +
+        'After FirmX opens, go to RobX -> Engine and click "Attach All Devices" ' +
+        '(or "Install RobX Engine").' + #13#10 +
+        'This switches your audio hooks to the DLL-only engine in C:\Program Files\FirmX\engine.',
+        mbInformation,
+        MB_OK
+      );
     end;
   end;
 end;

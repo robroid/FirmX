@@ -386,6 +386,16 @@ impl FirmXApp {
                         let _ = tx.send(UiCommand::EnableDongleBatteryMode);
                     }
                 }
+                TrayAction::SetMouseLedMode(m) => {
+                    let mode = match m {
+                        1 => DpiLedMode::Fixed,
+                        2 => DpiLedMode::Flicker,
+                        _ => DpiLedMode::Off,
+                    };
+                    if let Some(tx) = cb_cmd.get() {
+                        let _ = tx.send(UiCommand::SetMouseLedMode(mode));
+                    }
+                }
                 TrayAction::SetMouseDpiStage(idx) => {
                     if let Some(tx) = cb_cmd.get() {
                         let _ = tx.send(UiCommand::SetActiveDpi(idx));

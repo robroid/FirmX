@@ -1729,7 +1729,9 @@ impl HeadsetWorker {
                     self.toast("RobX Audio Engine setup is already running...", false);
                     return;
                 }
-                let installer_needed = !self.snap.eq_apo.installed;
+                let engine_dll_exists = std::path::Path::new(r"C:\Program Files\FirmX\engine\EqualizerAPO.dll").exists()
+                    || std::path::Path::new(r"C:\Program Files\EqualizerAPO\EqualizerAPO.dll").exists();
+                let installer_needed = !self.snap.eq_apo.installed && !engine_dll_exists;
                 let mut render_ids = Vec::new();
                 if let Some(id) = self.snap.render_guid.clone() {
                     render_ids.push(id);
