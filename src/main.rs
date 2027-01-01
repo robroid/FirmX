@@ -5,6 +5,7 @@ mod audio_dsp;
 mod headset;
 mod hid_win;
 mod logo;
+mod overlay;
 mod protocol;
 mod tray;
 mod ui_headset;

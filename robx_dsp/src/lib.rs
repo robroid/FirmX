@@ -1561,17 +1561,22 @@ impl SignalsmithPitch {
     }
 
     /// Studio Log-Domain True Spectral Envelope formant preservation (`Natural Voice`):
-    /// Tracks the smooth upper log-magnitude vocal-tract envelope (Imai & Abe / Rubber Band style)
-    /// across the full spectrum using boundary-exact zero-phase smoothing + iterative peak lifting.
-    /// Completely immune to kick-drum domination and Nyquist boundary collapse, keeping vocal
-    /// resonances (F1/F2/F3) warm and authentic while preserving bass punch and treble air.
+    /// Tracks the smooth upper log-magnitude vocal-tract envelope across 120 Hz..10.5 kHz
+    /// using frequency-adaptive zero-phase smoothing + iterative peak lifting.
+    /// Anchored strictly above 120 Hz so kick drums/sub-bass cannot smear upward into F1,
+    /// keeping vocal F1 tighter (~150-190 Hz) while bridging F2/F3 harmonics cleanly so
+    /// Natural Voice is unmistakably perceptible even at moderate shifts (+/-1.5 to +/-4 st).
     fn update_formants(&mut self) {
         let bands = self.bands;
-        if bands < 4 {
+        if bands < 8 {
             return;
         }
+        let hz_per_bin = self.sr / self.fft_samples as f32;
+        let start_b = ((120.0 / hz_per_bin).floor() as usize).clamp(1, bands - 4);
+        let end_b = ((10_500.0 / hz_per_bin).ceil() as usize).clamp(start_b + 2, bands);
+
         let mut max_log = -30.0_f32;
-        for b in 0..bands {
+        for b in start_b..end_b {
             let e = self.ch_bands[0][b].input_energy + self.ch_bands[1][b].input_energy;
             let l = 0.5 * (e + 1e-14).ln();
             self.formant_work[b] = l;
@@ -1579,57 +1584,75 @@ impl SignalsmithPitch {
                 max_log = l;
             }
         }
-        // Keep a clean 60 dB dynamic floor so deep inter-harmonic silence never drags down formants
+        // Keep a clean ~60 dB dynamic floor so deep inter-harmonic silence never drags down formants
         let floor_log = max_log - 7.0;
-        for b in 0..bands {
+        for b in start_b..end_b {
             if self.formant_work[b] < floor_log {
                 self.formant_work[b] = floor_log;
             }
         }
+        // Flat anchor below 120 Hz and above 10.5 kHz so sub-bass kicks never bleed upward into F1
+        let lo_val = self.formant_work[start_b];
+        for b in 0..start_b {
+            self.formant_work[b] = lo_val;
+        }
+        let hi_val = self.formant_work[end_b - 1];
+        for b in end_b..bands {
+            self.formant_work[b] = hi_val;
+        }
 
-        // Smooth width ~260 Hz bridges vocal F0 harmonics while faithfully tracking F1/F2/F3 hills
-        let bw_bins = (260.0 * self.fft_samples as f32 / self.sr).clamp(4.0, 96.0);
-        let slew = 1.0 / (1.0 + bw_bins * 0.5);
+        // Frequency-adaptive smoothing width: tighter around F1 (300-800 Hz) so vocal warmth/chest
+        // stays distinct, wider above 1.5 kHz to bridge harmonics cleanly without metallic ringing.
+        let bin_slew = |b: usize| -> f32 {
+            let hz = (b as f32 + 0.5) * hz_per_bin;
+            let bw_hz = (115.0 + 0.12 * hz).clamp(120.0, 420.0);
+            let bw_bins = (bw_hz / hz_per_bin).clamp(2.5, 96.0);
+            1.0 / (1.0 + bw_bins * 0.5)
+        };
 
-        // 4 iterations of True-Envelope peak lifting (boundary-exact zero-phase smoothing)
-        for _ in 0..4 {
+        // 3 iterations of adaptive True-Envelope upper-hull peak lifting (boundary-exact)
+        for _ in 0..3 {
             for b in 0..bands {
                 self.formant_metric[b] = self.formant_work[b];
             }
             let mut s = self.formant_metric[0];
             for b in 0..bands {
+                let slew = bin_slew(b);
                 s += (self.formant_metric[b] - s) * slew;
                 self.formant_metric[b] = s;
             }
             let mut s = self.formant_metric[bands - 1];
             for b in (0..bands).rev() {
+                let slew = bin_slew(b);
                 s += (self.formant_metric[b] - s) * slew;
                 self.formant_metric[b] = s;
             }
-            for b in 0..bands {
+            for b in start_b..end_b {
                 if self.formant_metric[b] > self.formant_work[b] {
                     self.formant_work[b] = self.formant_metric[b];
                 }
             }
         }
 
-        // Final boundary-exact zero-phase smooth produces the continuous upper log-envelope
+        // Final boundary-exact zero-phase pass produces the smooth continuous upper log-envelope
         for b in 0..bands {
             self.formant_metric[b] = self.formant_work[b];
         }
         let mut s = self.formant_metric[0];
         for b in 0..bands {
+            let slew = bin_slew(b);
             s += (self.formant_metric[b] - s) * slew;
             self.formant_metric[b] = s;
         }
         let mut s = self.formant_metric[bands - 1];
         for b in (0..bands).rev() {
+            let slew = bin_slew(b);
             s += (self.formant_metric[b] - s) * slew;
             self.formant_metric[b] = s;
         }
 
         let max_idx_f = (bands - 1) as f32;
-        let max_ln = 1.05_f32; // Smooth tanh ceiling ~ +/-9.1 dB amplitude (zero harsh clipping)
+        let max_ln = 1.80_f32; // Soft tanh ceiling ~ +/-15.6 dB so F1/F2 stay full-strength
         for b in 0..bands {
             let in_f = self.band_to_freq(b as f32);
             let out_f = self.map_freq(in_f);
@@ -1643,10 +1666,10 @@ impl SignalsmithPitch {
             let raw_delta = tgt_log - in_log;
             let delta = max_ln * (raw_delta / max_ln).tanh();
 
-            // Feather cleanly across 110..250 Hz (keeps sub-bass punch) & 7.0..10.5 kHz (keeps air)
+            // Feather across 100..180 Hz (keeps sub-bass punch, protects male F1) & 7.5..11 kHz (air)
             let hz = in_f * self.sr;
-            let low_w = ((hz - 110.0) / 140.0).clamp(0.0, 1.0);
-            let hi_w = ((10_500.0 - hz) / 3500.0).clamp(0.0, 1.0);
+            let low_w = ((hz - 100.0) / 80.0).clamp(0.0, 1.0);
+            let hi_w = ((11_000.0 - hz) / 3500.0).clamp(0.0, 1.0);
             let w = low_w * hi_w;
             let energy_ratio = (2.0 * delta * w).exp();
             self.ch_bands[0][b].input_energy *= energy_ratio;
@@ -5347,6 +5370,7 @@ struct VstInstance {
     spectrum: SpectrumTracker,
     cached: RobXLiveParams,
     shared: Arc<Mutex<RobXLiveParams>>,
+    pending_spectrum: Arc<Mutex<Option<(u32, [f32; 10])>>>,
     stop_poller: Arc<AtomicBool>,
     poller: Option<std::thread::JoinHandle<()>>,
     tmp_l: Vec<f32>,
@@ -5357,8 +5381,10 @@ impl VstInstance {
     fn new() -> Self {
         let initial = read_live_params_from_disk().unwrap_or_default();
         let shared = Arc::new(Mutex::new(initial));
+        let pending_spectrum: Arc<Mutex<Option<(u32, [f32; 10])>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let sh_bg = Arc::clone(&shared);
+        let sp_bg = Arc::clone(&pending_spectrum);
         let st_bg = Arc::clone(&stop);
 
         let poller = std::thread::Builder::new()
@@ -5366,6 +5392,8 @@ impl VstInstance {
             .spawn(move || {
                 // Compare full 256-byte packet payload so FirmX restarts or sequence wraps
                 // can never silently drop a live DSP update inside a long-lived audiodg.exe.
+                // Also flush spectrum snapshots here so the real-time audio callback never
+                // performs blocking NTFS file I/O (prevents rare hang/looping audio glitches).
                 let mut last_bytes: Option<[u8; LIVE_PACKET_BYTES]> = None;
                 while !st_bg.load(Ordering::Relaxed) {
                     if let Some((raw, p)) = read_live_params_with_bytes_from_disk() {
@@ -5375,6 +5403,10 @@ impl VstInstance {
                                 *g = p;
                             }
                         }
+                    }
+                    let pending = sp_bg.lock().ok().and_then(|mut g| g.take());
+                    if let Some((seq, bins)) = pending {
+                        write_spectrum_to_disk(seq, &bins);
                     }
                     std::thread::sleep(Duration::from_millis(6));
                 }
@@ -5388,10 +5420,11 @@ impl VstInstance {
             spectrum: SpectrumTracker::new(48_000.0),
             cached: initial,
             shared,
+            pending_spectrum,
             stop_poller: stop,
             poller,
-            tmp_l: vec![0.0; 2048],
-            tmp_r: vec![0.0; 2048],
+            tmp_l: vec![0.0; 8192],
+            tmp_r: vec![0.0; 8192],
         }
     }
 
@@ -5586,7 +5619,10 @@ unsafe extern "C" fn vst_process_replacing(
             .spectrum
             .process_and_maybe_bins(&inst.tmp_l[..n], &inst.tmp_r[..n])
         {
-            write_spectrum_to_disk(seq, &bins);
+            // Non-blocking handoff to background poller thread (zero disk I/O in audiodg callback)
+            if let Ok(mut slot) = inst.pending_spectrum.try_lock() {
+                *slot = Some((seq, bins));
+            }
         }
     }
 

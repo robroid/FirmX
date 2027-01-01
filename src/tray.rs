@@ -39,21 +39,23 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreateIconIndirect, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    EnumWindows, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-    SetClassLongPtrW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, ASFW_ANY,
-    GCLP_HBRBACKGROUND, GWLP_USERDATA, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, ICON_BIG,
-    ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-    SPI_GETMOUSE, SPI_GETMOUSESPEED, SPI_SETMOUSE, SPI_SETMOUSESPEED, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSW, WS_POPUP,
+    EnumWindows, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KillTimer,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SendMessageW, SetClassLongPtrW, SetForegroundWindow, SetMenuDefaultItem,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, ASFW_ANY, GCLP_HBRBACKGROUND, GWLP_USERDATA, HICON, HWND_NOTOPMOST,
+    HWND_TOPMOST, ICONINFO, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXICON, SM_CXSMICON,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETMOUSE, SPI_GETMOUSESPEED, SPI_SETMOUSE,
+    SPI_SETMOUSESPEED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_INPUT,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_TIMER,
+    WNDCLASSW, WS_POPUP,
 };
 
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -249,19 +251,19 @@ const WM_CLOSE_MSG: u32 = 0x0010;
 const WM_QUERYENDSESSION_MSG: u32 = 0x0011;
 const WM_ENDSESSION_MSG: u32 = 0x0016;
 static END_SESSION_QUIT_SENT: AtomicBool = AtomicBool::new(false);
-const HK_MIC_MUTE: i32 = 1;
-const HK_CYCLE_SURR: i32 = 2;
-const HK_TOGGLE_EQ: i32 = 3;
-const HK_OUT_MUTE: i32 = 4;
-const HK_TOGGLE_MASTER: i32 = 5;
-const HK_MOUSE_LED: i32 = 6;
-const HK_MOUSE_REFRESH: i32 = 7;
-const HK_VOL_UP: i32 = 8;
-const HK_VOL_DOWN: i32 = 9;
-const HK_SHOW_APP: i32 = 10;
-
 const NIIF_USER_ICON: u32 = 0x0000_0004;
 const NIIF_LARGE_ICON_FLAG: u32 = 0x0000_0020;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotifIcon {
+    #[default]
+    FirmX,
+    LowBattery,
+    Rob3D,
+    MicOn,
+    MicMuted,
+    Update,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyConflict {
@@ -555,12 +557,8 @@ pub enum TrayAction {
     SetMouseDpiStage(u8),
     SetMousePollingHz(u16),
     ToggleHeadsetMute,
-    AdjustRenderVolume(i8),
-    ToggleMicMute,
-    CycleSurroundMode,
     SetSurroundModeIdx(u8),
-    ToggleRobxMaster,
-    ToggleRobxEq,
+    HotkeyPressed { key: &'static str, notify: bool },
     SelectDspEngine(bool),
     SelectOutputDevice(Option<String>),
     SelectEqProfile(String),
@@ -619,6 +617,26 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 static DARK_BG_BRUSH: OnceLock<isize> = OnceLock::new();
 
 unsafe fn raise_window(hwnd: HWND) {
+    // Windows 11 ignores SetForegroundWindow when FirmX is open behind another app unless
+    // the calling thread temporarily shares the foreground/target input queue.
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    let fg_hwnd = GetForegroundWindow();
+    let cur_tid = GetCurrentThreadId();
+    let fg_tid = if !fg_hwnd.is_null() {
+        GetWindowThreadProcessId(fg_hwnd, null_mut())
+    } else {
+        0
+    };
+    let target_tid = GetWindowThreadProcessId(hwnd, null_mut());
+    let attach_fg = fg_tid != 0 && fg_tid != cur_tid;
+    let attach_tgt = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid;
+    if attach_fg {
+        AttachThreadInput(cur_tid, fg_tid, 1);
+    }
+    if attach_tgt {
+        AttachThreadInput(cur_tid, target_tid, 1);
+    }
+
     if IsIconic(hwnd) != 0 {
         ShowWindow(hwnd, SW_RESTORE);
     } else if IsZoomed(hwnd) != 0 {
@@ -626,7 +644,6 @@ unsafe fn raise_window(hwnd: HWND) {
     } else {
         ShowWindow(hwnd, SW_SHOW);
     }
-    BringWindowToTop(hwnd);
     SetWindowPos(
         hwnd,
         HWND_TOPMOST,
@@ -645,7 +662,15 @@ unsafe fn raise_window(hwnd: HWND) {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
     );
+    BringWindowToTop(hwnd);
     SetForegroundWindow(hwnd);
+
+    if attach_tgt {
+        AttachThreadInput(cur_tid, target_tid, 0);
+    }
+    if attach_fg {
+        AttachThreadInput(cur_tid, fg_tid, 0);
+    }
 }
 
 pub fn is_own_window_minimized() -> bool {
@@ -847,7 +872,8 @@ struct SharedTray {
     hwnd: isize,
     view: TrayView,
     robx_view: RobxTrayView,
-    pending_notif: Option<(String, String, bool)>,
+    robx_peak_bits: std::sync::atomic::AtomicU32,
+    pending_notif: Option<(String, String, bool, NotifIcon)>,
     hotkeys_enabled: bool,
     hotkey_bindings: std::collections::BTreeMap<String, crate::audio_dsp::HotkeyBinding>,
     hotkey_conflicts: std::collections::BTreeMap<String, HotkeyConflict>,
@@ -867,6 +893,7 @@ impl TrayHandle {
             hwnd: 0,
             view: TrayView::default(),
             robx_view: RobxTrayView::default(),
+            robx_peak_bits: std::sync::atomic::AtomicU32::new(0.0_f32.to_bits()),
             pending_notif: None,
             hotkeys_enabled: true,
             hotkey_bindings: crate::audio_dsp::default_hotkey_bindings(),
@@ -951,12 +978,30 @@ impl TrayHandle {
         }
     }
 
-    pub fn notify(&self, title: impl Into<String>, body: impl Into<String>) {
-        self.push_notification(title, body, true);
+    pub fn set_robx_output_peak(&self, peak: f32) {
+        if let Ok(guard) = self.shared.lock() {
+            guard
+                .robx_peak_bits
+                .store(peak.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
     }
 
-    pub fn notify_info(&self, title: impl Into<String>, body: impl Into<String>) {
-        self.push_notification(title, body, false);
+    pub fn mouse_dongle_led_on(&self) -> bool {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .view
+            .dongle_led_on
+    }
+
+    pub fn notify_with_icon(
+        &self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        warning: bool,
+        icon: NotifIcon,
+    ) {
+        self.push_notification(title, body, warning, icon);
     }
 
     pub fn set_hotkey_bindings(
@@ -985,10 +1030,16 @@ impl TrayHandle {
             .clone()
     }
 
-    fn push_notification(&self, title: impl Into<String>, body: impl Into<String>, warning: bool) {
+    fn push_notification(
+        &self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        warning: bool,
+        icon: NotifIcon,
+    ) {
         let hwnd = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pending_notif = Some((title.into(), body.into(), warning));
+            guard.pending_notif = Some((title.into(), body.into(), warning, icon));
             guard.hwnd
         };
         if hwnd != 0 {
@@ -1020,6 +1071,7 @@ struct WindowCtx {
     current_icon: HICON,
     robx_icon: HICON,
     firmx_icon: HICON,
+    notif_icons: [HICON; 5],
     taskbar_created_msg: u32,
     anim_origin: Instant,
     timer_interval_ms: u32,
@@ -1028,12 +1080,17 @@ struct WindowCtx {
     burst_until: Option<Instant>,
 }
 
-fn desired_robx_timer_ms(rv: &RobxTrayView) -> u32 {
+fn desired_robx_timer_ms(rv: &RobxTrayView, peak: f32) -> u32 {
     if rv.muted {
         0
     } else if rv.apo_ready && rv.master_enabled {
-        // 45 ms (~22 fps) renders silky-smooth Option A bar glide at <0.07% CPU
-        45
+        // Mirror FirmX sidebar RobX icon: energetic ~22 fps when audio plays,
+        // calm slow breathing (~9 fps) when idle / no music playing.
+        if peak > 0.025 {
+            45
+        } else {
+            110
+        }
     } else if !rv.apo_ready {
         95
     } else {
@@ -1168,17 +1225,16 @@ impl WindowCtx {
     }
 
     fn apply_robx_icon(&mut self, hwnd: HWND, add: bool) {
-        let rv = self
-            .shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .robx_view
-            .clone();
-        let want_ms = desired_robx_timer_ms(&rv);
+        let (rv, raw_peak) = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let pk = f32::from_bits(guard.robx_peak_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+            (guard.robx_view.clone(), pk)
+        };
+        let want_ms = desired_robx_timer_ms(&rv, raw_peak);
         self.sync_robx_anim_timer(hwnd, want_ms);
 
         let phase_secs = self.anim_origin.elapsed().as_secs_f32();
-        let new_icon = render_robx_icon(&rv, phase_secs);
+        let new_icon = render_robx_icon(&rv, phase_secs, raw_peak);
         if new_icon.is_null() {
             return;
         }
@@ -1230,6 +1286,12 @@ impl WindowCtx {
                 DestroyIcon(self.firmx_icon);
                 self.firmx_icon = null_mut();
             }
+            for icon in &mut self.notif_icons {
+                if !icon.is_null() {
+                    DestroyIcon(*icon);
+                    *icon = null_mut();
+                }
+            }
         }
     }
 
@@ -1240,7 +1302,7 @@ impl WindowCtx {
             .unwrap_or_else(|e| e.into_inner())
             .pending_notif
             .take();
-        let Some((title, body, is_warning)) = notif else {
+        let Some((title, body, is_warning, kind)) = notif else {
             return;
         };
         let mut nid = zeroed_nid();
@@ -1249,9 +1311,22 @@ impl WindowCtx {
         // Route info/update notifications via main RobX icon (uID = 2); keep warnings on mouse icon (uID = 1)
         nid.uID = if is_warning { 1 } else { 2 };
         nid.uFlags = NIF_INFO;
-        if !self.firmx_icon.is_null() {
+        let chosen = match kind {
+            NotifIcon::FirmX => self.firmx_icon,
+            NotifIcon::LowBattery => self.notif_icons[0],
+            NotifIcon::Rob3D => self.notif_icons[1],
+            NotifIcon::MicOn => self.notif_icons[2],
+            NotifIcon::MicMuted => self.notif_icons[3],
+            NotifIcon::Update => self.notif_icons[4],
+        };
+        let icon_handle = if !chosen.is_null() {
+            chosen
+        } else {
+            self.firmx_icon
+        };
+        if !icon_handle.is_null() {
             nid.dwInfoFlags = NIIF_USER_ICON | NIIF_LARGE_ICON_FLAG;
-            nid.hBalloonIcon = self.firmx_icon;
+            nid.hBalloonIcon = icon_handle;
         } else {
             nid.dwInfoFlags = if is_warning { NIIF_WARNING } else { NIIF_INFO };
         }
@@ -1559,6 +1634,7 @@ impl WindowCtx {
                 | if !rv.apo_ready { MF_GRAYED } else { 0 };
             AppendMenuW(menu, master_flags, IDM_ROBX_MASTER, master_lbl.as_ptr());
 
+            let robx_active = rv.apo_ready && rv.master_enabled;
             let eq_lbl_txt = if rv.active_profile.is_empty() {
                 "Equalizer".to_string()
             } else {
@@ -1566,12 +1642,12 @@ impl WindowCtx {
             };
             let eq_lbl = wide(&eq_lbl_txt);
             let eq_flags = MF_STRING
-                | if rv.eq_enabled && rv.apo_ready {
+                | if rv.eq_enabled && robx_active {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
                 }
-                | if !rv.apo_ready { MF_GRAYED } else { 0 };
+                | if !robx_active { MF_GRAYED } else { 0 };
             AppendMenuW(menu, eq_flags, IDM_ROBX_EQ, eq_lbl.as_ptr());
 
             // Rob3D submenu (Studio 2.0 / Tactical 7.1 / Nearfield 7.1 / Cinema 7.1)
@@ -1585,8 +1661,8 @@ impl WindowCtx {
                     AppendMenuW(
                         surr_sub,
                         MF_STRING
-                            | if active { MF_CHECKED } else { MF_UNCHECKED }
-                            | if !rv.apo_ready { MF_GRAYED } else { 0 },
+                            | if active && robx_active { MF_CHECKED } else { MF_UNCHECKED }
+                            | if !robx_active { MF_GRAYED } else { 0 },
                         IDM_ROBX_SURR_BASE + idx,
                         w.as_ptr(),
                     );
@@ -1597,7 +1673,12 @@ impl WindowCtx {
                     rv.surround_label.as_str()
                 };
                 let surr_hdr = wide(&format!("Rob3D: {surr_disp}"));
-                AppendMenuW(menu, MF_POPUP, surr_sub as usize, surr_hdr.as_ptr());
+                AppendMenuW(
+                    menu,
+                    MF_POPUP | if !robx_active { MF_GRAYED } else { 0 },
+                    surr_sub as usize,
+                    surr_hdr.as_ptr(),
+                );
             }
 
             // EQ Profile submenu
@@ -1608,13 +1689,20 @@ impl WindowCtx {
                         let w = wide(name);
                         AppendMenuW(
                             prof_sub,
-                            MF_STRING | if *active { MF_CHECKED } else { MF_UNCHECKED },
+                            MF_STRING
+                                | if *active && robx_active { MF_CHECKED } else { MF_UNCHECKED }
+                                | if !robx_active { MF_GRAYED } else { 0 },
                             IDM_ROBX_PROF_BASE + idx,
                             w.as_ptr(),
                         );
                     }
                     let prof_hdr = wide("EQ Profile");
-                    AppendMenuW(menu, MF_POPUP, prof_sub as usize, prof_hdr.as_ptr());
+                    AppendMenuW(
+                        menu,
+                        MF_POPUP | if !robx_active { MF_GRAYED } else { 0 },
+                        prof_sub as usize,
+                        prof_hdr.as_ptr(),
+                    );
                 }
             }
 
@@ -1625,8 +1713,8 @@ impl WindowCtx {
                 AppendMenuW(
                     eng_sub,
                     MF_STRING
-                        | if rv.engine_is_robx { MF_CHECKED } else { MF_UNCHECKED }
-                        | if !rv.apo_ready { MF_GRAYED } else { 0 },
+                        | if rv.engine_is_robx && robx_active { MF_CHECKED } else { MF_UNCHECKED }
+                        | if !robx_active { MF_GRAYED } else { 0 },
                     IDM_ROBX_ENG_ROBX,
                     robx_w.as_ptr(),
                 );
@@ -1634,8 +1722,8 @@ impl WindowCtx {
                 AppendMenuW(
                     eng_sub,
                     MF_STRING
-                        | if !rv.engine_is_robx { MF_CHECKED } else { MF_UNCHECKED }
-                        | if !rv.apo_ready { MF_GRAYED } else { 0 },
+                        | if !rv.engine_is_robx && robx_active { MF_CHECKED } else { MF_UNCHECKED }
+                        | if !robx_active { MF_GRAYED } else { 0 },
                     IDM_ROBX_ENG_BOOM,
                     boom_w.as_ptr(),
                 );
@@ -1644,7 +1732,12 @@ impl WindowCtx {
                 } else {
                     "DSP Engine (Boom3D)"
                 });
-                AppendMenuW(menu, MF_POPUP, eng_sub as usize, eng_hdr.as_ptr());
+                AppendMenuW(
+                    menu,
+                    MF_POPUP | if !robx_active { MF_GRAYED } else { 0 },
+                    eng_sub as usize,
+                    eng_hdr.as_ptr(),
+                );
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
@@ -1710,14 +1803,43 @@ impl WindowCtx {
             PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
 
+            let hk_notify = |key: &'static str| -> bool {
+                let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .hotkey_bindings
+                    .get(key)
+                    .map(|b| b.notify)
+                    .unwrap_or_else(|| {
+                        crate::audio_dsp::HOTKEY_SPECS
+                            .iter()
+                            .find(|s| s.key == key)
+                            .map(|s| s.default.notify)
+                            .unwrap_or(true)
+                    })
+            };
             match chosen {
                 IDM_ROBX_OPEN => (self.on_action)(TrayAction::OpenRobX),
-                IDM_ROBX_MASTER => (self.on_action)(TrayAction::ToggleRobxMaster),
-                IDM_ROBX_EQ => (self.on_action)(TrayAction::ToggleRobxEq),
-                IDM_ROBX_SURROUND => (self.on_action)(TrayAction::CycleSurroundMode),
+                IDM_ROBX_MASTER => (self.on_action)(TrayAction::HotkeyPressed {
+                    key: "toggle_master",
+                    notify: hk_notify("toggle_master"),
+                }),
+                IDM_ROBX_EQ => (self.on_action)(TrayAction::HotkeyPressed {
+                    key: "toggle_eq",
+                    notify: hk_notify("toggle_eq"),
+                }),
+                IDM_ROBX_SURROUND => (self.on_action)(TrayAction::HotkeyPressed {
+                    key: "cycle_surround",
+                    notify: hk_notify("cycle_surround"),
+                }),
                 IDM_ROBX_MIXER => (self.on_action)(TrayAction::OpenRobXTab(3)),
-                IDM_ROBX_MUTE => (self.on_action)(TrayAction::ToggleHeadsetMute),
-                IDM_ROBX_MIC_MUTE => (self.on_action)(TrayAction::ToggleMicMute),
+                IDM_ROBX_MUTE => (self.on_action)(TrayAction::HotkeyPressed {
+                    key: "output_mute",
+                    notify: hk_notify("output_mute"),
+                }),
+                IDM_ROBX_MIC_MUTE => (self.on_action)(TrayAction::HotkeyPressed {
+                    key: "mic_mute",
+                    notify: hk_notify("mic_mute"),
+                }),
                 IDM_ROBX_ENG_ROBX => (self.on_action)(TrayAction::SelectDspEngine(true)),
                 IDM_ROBX_ENG_BOOM => (self.on_action)(TrayAction::SelectDspEngine(false)),
                 IDM_AUTOSTART => {
@@ -1786,6 +1908,13 @@ fn run_tray_loop(shared: Arc<Mutex<SharedTray>>, on_action: Box<dyn Fn(TrayActio
             }
             bgra_pixels_to_hicon(&rgba, 64)
         };
+        let notif_icons = [
+            bgra_pixels_to_hicon(&render_notif_icon_bgra(NotifIcon::LowBattery, 64), 64),
+            bgra_pixels_to_hicon(&render_notif_icon_bgra(NotifIcon::Rob3D, 64), 64),
+            bgra_pixels_to_hicon(&render_notif_icon_bgra(NotifIcon::MicOn, 64), 64),
+            bgra_pixels_to_hicon(&render_notif_icon_bgra(NotifIcon::MicMuted, 64), 64),
+            bgra_pixels_to_hicon(&render_notif_icon_bgra(NotifIcon::Update, 64), 64),
+        ];
         let tb_msg_name = wide("TaskbarCreated");
         let mut ctx = Box::new(WindowCtx {
             shared: Arc::clone(&shared),
@@ -1793,6 +1922,7 @@ fn run_tray_loop(shared: Arc<Mutex<SharedTray>>, on_action: Box<dyn Fn(TrayActio
             current_icon: null_mut(),
             robx_icon: null_mut(),
             firmx_icon,
+            notif_icons,
             taskbar_created_msg: RegisterWindowMessageW(tb_msg_name.as_ptr()),
             anim_origin: Instant::now(),
             timer_interval_ms: 0,
@@ -1891,24 +2021,20 @@ unsafe extern "system" fn tray_wnd_proc(
                 return 0;
             }
             WM_HOTKEY_MSG => {
-                match wparam as i32 {
-                    HK_MIC_MUTE => (ctx.on_action)(TrayAction::ToggleMicMute),
-                    HK_CYCLE_SURR => (ctx.on_action)(TrayAction::CycleSurroundMode),
-                    HK_TOGGLE_EQ => (ctx.on_action)(TrayAction::ToggleRobxEq),
-                    HK_OUT_MUTE => (ctx.on_action)(TrayAction::ToggleHeadsetMute),
-                    HK_TOGGLE_MASTER => (ctx.on_action)(TrayAction::ToggleRobxMaster),
-                    HK_MOUSE_LED => {
-                        let next_on = {
-                            let guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-                            !guard.view.dongle_led_on
-                        };
-                        (ctx.on_action)(TrayAction::SetDongleLedOn(next_on));
-                    }
-                    HK_MOUSE_REFRESH => (ctx.on_action)(TrayAction::RefreshMouse),
-                    HK_VOL_UP => (ctx.on_action)(TrayAction::AdjustRenderVolume(5)),
-                    HK_VOL_DOWN => (ctx.on_action)(TrayAction::AdjustRenderVolume(-5)),
-                    HK_SHOW_APP => (ctx.on_action)(TrayAction::ShowWindow),
-                    _ => {}
+                let hk_id = wparam as i32;
+                if let Some(spec) = crate::audio_dsp::HOTKEY_SPECS.iter().find(|s| s.id == hk_id) {
+                    let notify = {
+                        let guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .hotkey_bindings
+                            .get(spec.key)
+                            .map(|b| b.notify)
+                            .unwrap_or(spec.default.notify)
+                    };
+                    (ctx.on_action)(TrayAction::HotkeyPressed {
+                        key: spec.key,
+                        notify,
+                    });
                 }
                 return 0;
             }
@@ -2821,7 +2947,7 @@ fn format_robx_tooltip(rv: &RobxTrayView) -> String {
 /// Option A: Supersampled transparent monochrome Spectrum Monolith (3-bar acoustic equalizer)
 /// with silky 22 fps fluid animation: pure white center blade & silver outer blades when live,
 /// amber center when setup needed, calm low slate when bypassed, and crisp red slash when muted.
-fn render_robx_bitmap_sized(rv: &RobxTrayView, phase_secs: f32, size: usize) -> Vec<u8> {
+fn render_robx_bitmap_sized(rv: &RobxTrayView, phase_secs: f32, peak: f32, size: usize) -> Vec<u8> {
     let size = size.clamp(16, 64);
     let ss: usize = 4;
     let hr = size * ss;
@@ -2849,6 +2975,8 @@ fn render_robx_bitmap_sized(rv: &RobxTrayView, phase_secs: f32, size: usize) -> 
     let live = rv.apo_ready && rv.master_enabled && !rv.muted;
     let bypassed = rv.apo_ready && !rv.master_enabled && !rv.muted;
     let setup_needed = !rv.apo_ready && !rv.muted;
+    let pk = if live { peak.clamp(0.0, 1.0).powf(0.78) } else { 0.0 };
+    let active_beat = live && pk > 0.025;
     let pulse = 0.5 + 0.5 * (phase_secs * 2.6).sin();
 
     // Exact Option A bottom-anchored 3-bar geometry (in 32x32 logical coordinate space)
@@ -2858,12 +2986,26 @@ fn render_robx_bitmap_sized(rv: &RobxTrayView, phase_secs: f32, size: usize) -> 
     let bar_rad = 2.65_f32;
     let xs: [f32; 3] = [6.5, 16.0, 25.5];
 
+    // Matches FirmX sidebar `draw_icon_robx_animated` 1:1: energetic reactive blades
+    // while music plays, calm slow breathing when idle with no audio playing.
     let fracs: [f32; 3] = if live {
-        [
-            0.48 + 0.34 * (phase_secs * 2.85).sin(),
-            0.66 + 0.28 * (phase_secs * 3.70 + 1.35).sin(),
-            0.46 + 0.34 * (phase_secs * 3.20 + 2.65).sin(),
-        ]
+        if active_beat {
+            let p1 = 0.5 + 0.5 * (phase_secs * 4.2 + 0.1).sin();
+            let p2 = 0.5 + 0.5 * (phase_secs * 5.0 + 1.8).sin();
+            let p3 = 0.5 + 0.5 * (phase_secs * 3.7 + 3.4).sin();
+            [
+                0.40 + (0.24 + 0.22 * pk) * p1,
+                0.60 + (0.24 + 0.22 * pk) * p2,
+                0.38 + (0.22 + 0.22 * pk) * p3,
+            ]
+        } else {
+            let b = 0.5 + 0.5 * (phase_secs * 1.9).sin();
+            [
+                0.40 + 0.08 * b,
+                0.64 + 0.10 * b,
+                0.44 + 0.07 * (1.0 - b),
+            ]
+        }
     } else if bypassed {
         [0.34, 0.34, 0.34]
     } else if setup_needed {
@@ -2961,10 +3103,134 @@ fn render_robx_bitmap_sized(rv: &RobxTrayView, phase_secs: f32, size: usize) -> 
     px
 }
 
-fn render_robx_icon(rv: &RobxTrayView, phase_secs: f32) -> HICON {
+fn render_robx_icon(rv: &RobxTrayView, phase_secs: f32, peak: f32) -> HICON {
     let size = native_tray_icon_size();
-    let px = render_robx_bitmap_sized(rv, phase_secs, size);
+    let px = render_robx_bitmap_sized(rv, phase_secs, peak, size);
     bgra_pixels_to_hicon(&px, size)
+}
+
+/// Renders context-aware 64x64 BGRA notification badges for Windows' large far-left toast slot
+/// while the small top-left header stays the official FirmX logo via `AppUserModelID`.
+fn render_notif_icon_bgra(kind: NotifIcon, size: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; size * size * 4];
+    let blend = |buf: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8, a: f32| {
+        if x >= size || y >= size || a <= 0.0 {
+            return;
+        }
+        let a = a.clamp(0.0, 1.0);
+        let idx = (y * size + x) * 4;
+        let da = buf[idx + 3] as f32 / 255.0;
+        let out_a = a + da * (1.0 - a);
+        if out_a <= 0.0001 {
+            return;
+        }
+        let mix = |sc: u8, dc: u8| -> u8 {
+            (((sc as f32 * a) + (dc as f32 * da * (1.0 - a))) / out_a)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        buf[idx] = mix(b, buf[idx]);
+        buf[idx + 1] = mix(g, buf[idx + 1]);
+        buf[idx + 2] = mix(r, buf[idx + 2]);
+        buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    };
+    let sd_rbox = |px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, rad: f32| -> f32 {
+        let qx = (px - cx).abs() - (hw - rad);
+        let qy = (py - cy).abs() - (hh - rad);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+    };
+    let sd_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let wx = px - ax;
+        let wy = py - ay;
+        let h = ((wx * vx + wy * vy) / (vx * vx + vy * vy).max(1e-5)).clamp(0.0, 1.0);
+        (wx - vx * h).hypot(wy - vy * h)
+    };
+    let s = size as f32;
+    let is_red = matches!(kind, NotifIcon::LowBattery | NotifIcon::MicMuted);
+    let (br, bg, bb) = if is_red {
+        (248u8, 113u8, 113u8)
+    } else {
+        (245u8, 245u8, 247u8)
+    };
+
+    for y in 0..size {
+        for x in 0..size {
+            let px = (x as f32 + 0.5) / s;
+            let py = (y as f32 + 0.5) / s;
+            // Rounded obsidian badge backdrop
+            let d_bg = sd_rbox(px, py, 0.5, 0.5, 0.45, 0.45, 0.22);
+            let bg_a = (0.5 - d_bg * s).clamp(0.0, 1.0);
+            if bg_a > 0.0 {
+                if is_red {
+                    blend(&mut buf, x, y, 28, 14, 16, bg_a);
+                } else {
+                    blend(&mut buf, x, y, 16, 17, 22, bg_a);
+                }
+            }
+            let d_bd = (d_bg + 0.022).abs() - 0.014;
+            let bd_a = (0.5 - d_bd * s).clamp(0.0, 1.0) * if is_red { 0.72 } else { 0.26 };
+            if bd_a > 0.0 {
+                blend(&mut buf, x, y, br, bg, bb, bd_a);
+            }
+
+            match kind {
+                NotifIcon::LowBattery => {
+                    // Battery outline + terminal cap + low red bar
+                    let body = sd_rbox(px, py, 0.47, 0.5, 0.25, 0.145, 0.04);
+                    let stroke_a = (0.5 - (body.abs() - 0.022) * s).clamp(0.0, 1.0);
+                    blend(&mut buf, x, y, 248, 113, 113, stroke_a);
+                    let cap = sd_rbox(px, py, 0.755, 0.5, 0.028, 0.06, 0.018);
+                    blend(&mut buf, x, y, 248, 113, 113, (0.5 - cap * s).clamp(0.0, 1.0));
+                    let fill = sd_rbox(px, py, 0.345, 0.5, 0.065, 0.088, 0.018);
+                    blend(&mut buf, x, y, 239, 68, 68, (0.5 - fill * s).clamp(0.0, 1.0));
+                }
+                NotifIcon::Rob3D => {
+                    let r = (px - 0.5).hypot(py - 0.5);
+                    let dot = (0.5 - (r - 0.075) * s).clamp(0.0, 1.0);
+                    blend(&mut buf, x, y, 245, 245, 247, dot);
+                    for (rad, al) in [(0.195f32, 0.85f32), (0.31f32, 0.52f32)] {
+                        let ring = (0.5 - ((r - rad).abs() - 0.022) * s).clamp(0.0, 1.0) * al;
+                        blend(&mut buf, x, y, 245, 245, 247, ring);
+                    }
+                }
+                NotifIcon::MicOn | NotifIcon::MicMuted => {
+                    let (mr, mg, mb) = if kind == NotifIcon::MicMuted {
+                        (161u8, 161u8, 170u8)
+                    } else {
+                        (245u8, 245u8, 247u8)
+                    };
+                    let cap = sd_rbox(px, py, 0.5, 0.39, 0.09, 0.16, 0.09);
+                    blend(&mut buf, x, y, mr, mg, mb, (0.5 - cap * s).clamp(0.0, 1.0));
+                    let dr = (px - 0.5).hypot(py - 0.44);
+                    let arc = if py >= 0.44 {
+                        (0.5 - ((dr - 0.175).abs() - 0.022) * s).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    blend(&mut buf, x, y, mr, mg, mb, arc);
+                    let stem = sd_seg(px, py, 0.5, 0.62, 0.5, 0.74) - 0.022;
+                    let base = sd_seg(px, py, 0.38, 0.74, 0.62, 0.74) - 0.022;
+                    blend(&mut buf, x, y, mr, mg, mb, (0.5 - stem.min(base) * s).clamp(0.0, 1.0));
+                    if kind == NotifIcon::MicMuted {
+                        let sl = sd_seg(px, py, 0.25, 0.24, 0.75, 0.76) - 0.03;
+                        blend(&mut buf, x, y, 248, 113, 113, (0.5 - sl * s).clamp(0.0, 1.0));
+                    }
+                }
+                NotifIcon::Update => {
+                    let shaft = sd_seg(px, py, 0.5, 0.24, 0.5, 0.60) - 0.03;
+                    let l_arr = sd_seg(px, py, 0.35, 0.47, 0.5, 0.62) - 0.03;
+                    let r_arr = sd_seg(px, py, 0.65, 0.47, 0.5, 0.62) - 0.03;
+                    let tray = sd_seg(px, py, 0.29, 0.73, 0.71, 0.73) - 0.028;
+                    let d = shaft.min(l_arr).min(r_arr).min(tray);
+                    blend(&mut buf, x, y, 245, 245, 247, (0.5 - d * s).clamp(0.0, 1.0));
+                }
+                NotifIcon::FirmX => {}
+            }
+        }
+    }
+    buf
 }
 
 fn bgra_pixels_to_hicon(px: &[u8], size: usize) -> HICON {
@@ -3094,6 +3360,21 @@ mod tests {
     }
 
     #[test]
+    fn notification_icons_render_distinct_crisp_bitmaps() {
+        let lb = render_notif_icon_bgra(NotifIcon::LowBattery, 64);
+        let r3 = render_notif_icon_bgra(NotifIcon::Rob3D, 64);
+        let mo = render_notif_icon_bgra(NotifIcon::MicOn, 64);
+        let mm = render_notif_icon_bgra(NotifIcon::MicMuted, 64);
+        let up = render_notif_icon_bgra(NotifIcon::Update, 64);
+        assert_eq!(lb.len(), 64 * 64 * 4);
+        assert_ne!(lb, r3);
+        assert_ne!(r3, mo);
+        assert_ne!(mo, mm);
+        assert_ne!(mo, up);
+        assert!(lb[3] < 20, "corner must remain transparent");
+    }
+
+    #[test]
     fn native_sized_tray_bitmaps_stay_transparent_and_crisp() {
         let view = TrayView {
             receiver_connected: true,
@@ -3196,14 +3477,15 @@ mod tests {
         assert!(tip.contains("Vol 84"));
         assert!(tip.contains("EQ: robroidx"));
 
-        // Verify live Option A icon animates smoothly at high cadence (45 ms ~22 fps)
-        let f0 = render_robx_bitmap_sized(&live, 0.0, 32);
-        let f1 = render_robx_bitmap_sized(&live, 0.35, 32);
+        // Verify live Option A icon slows down calmly when idle and runs 45 ms (~22 fps) with audio
+        let f0 = render_robx_bitmap_sized(&live, 0.0, 0.65, 32);
+        let f1 = render_robx_bitmap_sized(&live, 0.35, 0.65, 32);
         assert_ne!(f0, f1, "live Option A RobX tray icon should animate smoothly across frames");
-        assert_eq!(desired_robx_timer_ms(&live), 45);
+        assert_eq!(desired_robx_timer_ms(&live, 0.0), 110);
+        assert_eq!(desired_robx_timer_ms(&live, 0.65), 45);
 
         for sz in [16usize, 20, 24, 32] {
-            let px = render_robx_bitmap_sized(&live, 0.0, sz);
+            let px = render_robx_bitmap_sized(&live, 0.0, 0.65, sz);
             assert_eq!(px.len(), sz * sz * 4);
             // Fully transparent corners (no squircle background box!)
             assert_eq!(px[3], 0, "size={sz} top-left corner should be fully transparent");
@@ -3231,8 +3513,8 @@ mod tests {
         // Muted renders crimson diagonal slash and stops timer
         let mut muted = live.clone();
         muted.muted = true;
-        assert_eq!(desired_robx_timer_ms(&muted), 0);
-        let m_px = render_robx_bitmap_sized(&muted, 0.0, 32);
+        assert_eq!(desired_robx_timer_ms(&muted, 0.0), 0);
+        let m_px = render_robx_bitmap_sized(&muted, 0.0, 0.0, 32);
         let c_idx = (16 * 32 + 16) * 4;
         assert!(
             m_px[c_idx + 2] > m_px[c_idx + 1].saturating_add(60) && m_px[c_idx + 3] > 200,
@@ -3243,9 +3525,9 @@ mod tests {
         // Bypassed renders calm low slate bars and stays static
         let mut bypass = live.clone();
         bypass.master_enabled = false;
-        assert_eq!(desired_robx_timer_ms(&bypass), 0);
-        let b_px = render_robx_bitmap_sized(&bypass, 0.0, 32);
-        assert_ne!(b_px, render_robx_bitmap_sized(&live, 0.0, 32));
+        assert_eq!(desired_robx_timer_ms(&bypass, 0.0), 0);
+        let b_px = render_robx_bitmap_sized(&bypass, 0.0, 0.0, 32);
+        assert_ne!(b_px, render_robx_bitmap_sized(&live, 0.0, 0.0, 32));
         assert!(format_robx_tooltip(&bypass).contains("Bypassed"));
     }
 }

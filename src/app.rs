@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 
 // --- Bundled Inter Variable + static Inter weights (SIL OFL 1.1) ---
 const FONT_INTER_VAR: &[u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
-const FONT_INTER_REG: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
-const FONT_INTER_MED: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+pub const FONT_INTER_REG: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+pub const FONT_INTER_MED: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
 pub const FONT_INTER_SEMI: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 
 const FAM_MEDIUM: &str = "inter-medium";
@@ -292,6 +292,18 @@ pub struct FirmXApp {
     pub(crate) hotkeys_open: bool,
     hotkeys_opened_at: Option<Instant>,
     pub(crate) hotkey_capture_key: Option<String>,
+    pub(crate) overlay_open: bool,
+    overlay_opened_at: Option<Instant>,
+    overlay_test_idx: usize,
+    overlay_pin_preview: bool,
+    overlay_last_pinned: Option<(
+        crate::audio_dsp::OverlaySettings,
+        usize,
+        u8,
+        crate::audio_dsp::SurroundMode,
+        u16,
+        [u8; 3],
+    )>,
     win_pointer: WinPointerSettings,
     win_pointer_client: Option<WinPointerClient>,
     pending_tray_nav: Arc<Mutex<Option<(ActiveDevice, Option<RobXTab>)>>>,
@@ -411,21 +423,6 @@ impl FirmXApp {
                         let _ = tx.send(HeadsetCommand::ToggleRenderMute);
                     }
                 }
-                TrayAction::AdjustRenderVolume(delta) => {
-                    if let Some(tx) = cb_hs_cmd.get() {
-                        let _ = tx.send(HeadsetCommand::AdjustRenderVolume(delta));
-                    }
-                }
-                TrayAction::ToggleMicMute => {
-                    if let Some(tx) = cb_hs_cmd.get() {
-                        let _ = tx.send(HeadsetCommand::ToggleCaptureMute);
-                    }
-                }
-                TrayAction::CycleSurroundMode => {
-                    if let Some(tx) = cb_hs_cmd.get() {
-                        let _ = tx.send(HeadsetCommand::CycleSurroundMode);
-                    }
-                }
                 TrayAction::SetSurroundModeIdx(idx) => {
                     let modes = crate::audio_dsp::SurroundMode::ALL;
                     if let Some(&mode) = modes.get(idx as usize) {
@@ -434,16 +431,78 @@ impl FirmXApp {
                         }
                     }
                 }
-                TrayAction::ToggleRobxMaster => {
-                    if let Some(tx) = cb_hs_cmd.get() {
-                        let _ = tx.send(HeadsetCommand::ToggleMasterEnabled);
+                TrayAction::HotkeyPressed { key, notify } => match key {
+                    "mouse_led" => {
+                        let next_on = cb_tray
+                            .get()
+                            .map(|t| !t.mouse_dongle_led_on())
+                            .unwrap_or(true);
+                        if let Some(tx) = cb_cmd.get() {
+                            let _ = tx.send(UiCommand::SetDonglePower(next_on));
+                        }
+                        crate::overlay::show_overlay_mouse(
+                            "4K Receiver Light",
+                            if next_on { "Light On" } else { "Light Off" },
+                            if next_on { "ON" } else { "OFF" },
+                            None,
+                            crate::overlay::OverlayIcon::Dpi,
+                            None,
+                            false,
+                        );
+                        if notify {
+                            if let Some(t) = cb_tray.get() {
+                                t.notify_with_icon(
+                                    "4K Receiver Light",
+                                    if next_on { "Light turned on" } else { "Light turned off" },
+                                    false,
+                                    crate::tray::NotifIcon::FirmX,
+                                );
+                            }
+                        }
                     }
-                }
-                TrayAction::ToggleRobxEq => {
-                    if let Some(tx) = cb_hs_cmd.get() {
-                        let _ = tx.send(HeadsetCommand::ToggleEqEnabled);
+                    "mouse_refresh" => {
+                        if let Some(tx) = cb_cmd.get() {
+                            let _ = tx.send(UiCommand::RefreshAll);
+                        }
+                        crate::overlay::show_overlay_mouse(
+                            "AJ139 Pro 4K",
+                            "Refreshed",
+                            "SYNC",
+                            None,
+                            crate::overlay::OverlayIcon::Dpi,
+                            None,
+                            false,
+                        );
+                        if notify {
+                            if let Some(t) = cb_tray.get() {
+                                t.notify_with_icon(
+                                    "AJ139 Pro 4K",
+                                    "Mouse telemetry refreshed",
+                                    false,
+                                    crate::tray::NotifIcon::FirmX,
+                                );
+                            }
+                        }
                     }
-                }
+                    "show_app" => {
+                        wake_window();
+                        if notify {
+                            if let Some(t) = cb_tray.get() {
+                                t.notify_with_icon(
+                                    "FirmX",
+                                    "Window focused",
+                                    false,
+                                    crate::tray::NotifIcon::FirmX,
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(tx) = cb_hs_cmd.get() {
+                            let _ = tx.send(HeadsetCommand::HotkeyPressed { key, notify });
+                        }
+                    }
+                },
                 TrayAction::SelectDspEngine(use_robx) => {
                     if let Some(tx) = cb_hs_cmd.get() {
                         let mode = if use_robx {
@@ -484,6 +543,7 @@ impl FirmXApp {
                 }
                 TrayAction::Quit => {
                     cb_quit.store(true, Ordering::SeqCst);
+                    crate::overlay::shutdown_overlay();
                     if let Some(tx) = cb_cmd.get() {
                         let _ = tx.send(UiCommand::Shutdown);
                     }
@@ -559,7 +619,7 @@ impl FirmXApp {
             display_glow_rgb: [255.0, 255.0, 255.0],
             display_glow_alpha: 1.0,
             last_frame_at: Instant::now(),
-            active_button_pin: 3,
+            active_button_pin: 0,
             hdr_seq: [0; 7],
             hdr_seq_at: Instant::now(),
             row_heights: HashMap::new(),
@@ -607,6 +667,11 @@ impl FirmXApp {
             hotkeys_open: false,
             hotkeys_opened_at: None,
             hotkey_capture_key: None,
+            overlay_open: false,
+            overlay_opened_at: None,
+            overlay_test_idx: 0,
+            overlay_pin_preview: true,
+            overlay_last_pinned: None,
             win_pointer: read_win_pointer_settings(),
             win_pointer_client: Some(WinPointerClient::spawn()),
             pending_tray_nav,
@@ -1050,6 +1115,19 @@ impl FirmXApp {
 
                         if s.low_battery_alert_active && !was_low_alert {
                             self.trigger_transition(TransitionKind::LowBattery(s.battery_pct));
+                            if self.hs_draft.overlay.enabled && self.hs_draft.overlay.show_mouse {
+                                let bp = s.battery_pct.unwrap_or(0);
+                                crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                                    title: "AJ139 Pro 4K".to_string(),
+                                    subtitle: "Low Battery".to_string(),
+                                    badge: format!("{bp}%"),
+                                    progress: Some(bp as f32 / 100.0),
+                                    icon: crate::overlay::OverlayIcon::LowBattery,
+                                    dot_color: None,
+                                    alert: true,
+                                    settings: self.hs_draft.overlay,
+                                });
+                            }
                         } else if s.charging && !was_charging {
                             self.trigger_transition(TransitionKind::ChargingStarted);
                         } else if !s.charging
@@ -1127,6 +1205,35 @@ impl FirmXApp {
                             }
                         }
                     }
+                    if let Some(ref cfg) = s.config {
+                        let c_idx = (cfg.dpi_active as usize).min(cfg.dpi_stages.len().saturating_sub(1));
+                        if let Some(st) = cfg.dpi_stages.get(c_idx) {
+                            crate::overlay::update_mouse_led_rgb(st.color);
+                        }
+                    }
+                    if self.had_first_snapshot {
+                        if let (Some(prev_c), Some(new_c)) = (&self.snap.config, &s.config) {
+                            if prev_c.dpi_active != new_c.dpi_active
+                                && self.hs_draft.overlay.enabled
+                                && self.hs_draft.overlay.show_mouse
+                            {
+                                let idx = (new_c.dpi_active as usize).min(new_c.dpi_stages.len().saturating_sub(1));
+                                let st = new_c.dpi_stages.get(idx);
+                                let dpi_val = st.map(|d| d.x).unwrap_or(800);
+                                let stage_rgb = st.map(|d| d.color).unwrap_or([255, 255, 255]);
+                                crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                                    title: "AJ139 Pro 4K".to_string(),
+                                    subtitle: format!("DPI Stage {}", idx + 1),
+                                    badge: format!("{dpi_val}"),
+                                    progress: None,
+                                    icon: crate::overlay::OverlayIcon::Dpi,
+                                    dot_color: Some(stage_rgb),
+                                    alert: false,
+                                    settings: self.hs_draft.overlay,
+                                });
+                            }
+                        }
+                    }
                     self.snap = *s;
                 }
                 WorkerEvent::Packet(entry) => {
@@ -1195,6 +1302,9 @@ impl FirmXApp {
                         {
                             self.hs_draft.global_hotkeys_enabled =
                                 s.settings.global_hotkeys_enabled;
+                        }
+                        if self.hs_snap.settings.overlay != s.settings.overlay && !self.overlay_open {
+                            self.hs_draft.overlay = s.settings.overlay;
                         }
                         if self.hs_snap.settings.device_profiles != s.settings.device_profiles {
                             self.hs_draft.device_profiles = s.settings.device_profiles.clone();
@@ -2151,16 +2261,23 @@ impl FirmXApp {
                             hp.text(pos2(eq_x, cy + 5.8), egui::Align2::LEFT_CENTER, eq_fit, eq_font, if eq_on { INK_PURE } else { INK_DIM });
                         }
 
-                        // Segment 2: MIC (Reactive Capsule Mic Icon; circle halo strictly when Sidetone is live)
+                        // Segment 2: MIC (Option C · Broadcast Wave Arcs + Cutout Diagonal Slash transition)
+                        let robx_mic_mute_t = ctx.animate_value_with_time(
+                            ui.id().with("robx_hud_mic_mute_t"),
+                            if self.hs_snap.capture_muted { 1.0 } else { 0.0 },
+                            0.28,
+                        );
                         draw_hud_mic_icon(
                             hp,
-                            pos2(r2.left() + 20.0, cy),
+                            pos2(r2.left() + 19.5, cy),
                             self.display_mic_peak,
-                            self.hs_snap.capture_muted,
+                            robx_mic_mute_t,
                             apo_ready && self.hs_draft.mic_enc_enabled,
                             self.hs_snap.sidetone_active,
+                            ctx.input(|i| i.time) as f32,
+                            lerp_color(BG_CARD, BG_HOVER, h2 * 0.72),
                         );
-                        let t2_x = r2.left() + 36.0;
+                        let t2_x = r2.left() + 38.0;
                         hp.text(pos2(t2_x, cy - 10.5), egui::Align2::LEFT_CENTER, "MIC", font_med(8.8), lerp_color(INK_DIM, INK_HIGH, h2 * 0.75));
                         let (mic_tag, mic_tag_col) = if self.hs_snap.capture_muted {
                             ("MUTE", ALERT_RED)
@@ -2211,7 +2328,12 @@ impl FirmXApp {
                         let dg = hp.layout_no_wrap(disp_dev, dev_font, dev_col);
                         hp.galley(pos2(ch_c.x - 7.0 - dg.size().x, top_cy - dg.size().y * 0.5), dg, dev_col);
 
-                        // Music-reactive speaker vector icon (bass cone + bass/mid/treble arcs scaled by volume)
+                        // Music-reactive speaker vector icon (Option C · smooth wave-retract to clean X)
+                        let robx_out_mute_t = ctx.animate_value_with_time(
+                            ui.id().with("robx_hud_out_mute_t"),
+                            if out_muted { 1.0 } else { 0.0 },
+                            0.28,
+                        );
                         let spk_c = pos2(spk_btn_r.center().x + 2.0, bot_cy);
                         draw_hud_output_icon(
                             hp,
@@ -2220,40 +2342,31 @@ impl FirmXApp {
                             &self.display_spectrum,
                             self.hs_snap.render_vol_pct,
                             !has_out,
-                            out_muted,
+                            robx_out_mute_t,
                         );
 
-                        // Sleek machined slider track + active fill + responsive thumb
-                        let frac = if has_out { self.hs_snap.render_vol_pct as f32 / 100.0 } else { 0.0 };
-                        let thumb_x = track_l + (track_r - track_l) * frac;
-                        let track_rect = Rect::from_min_max(pos2(track_l, bot_cy - 1.7), pos2(track_r, bot_cy + 1.7));
-                        hp.rect_filled(track_rect, CornerRadius::same(2), BG_TRACK);
-                        if thumb_x > track_l + 0.5 {
-                            let fill_rect = Rect::from_min_max(pos2(track_l, bot_cy - 1.7), pos2(thumb_x, bot_cy + 1.7));
-                            hp.rect_filled(
-                                fill_rect,
-                                CornerRadius::same(2),
-                                if out_muted { ALERT_RED.gamma_multiply(0.55) } else { INK_PURE },
-                            );
-                        }
-                        let tr = 4.0 + fhov * 1.1;
-                        if fhov > 0.05 && has_out {
-                            hp.circle_filled(
-                                pos2(thumb_x, bot_cy),
-                                tr + 3.0,
-                                (if out_muted { ALERT_RED } else { INK_PURE }).gamma_multiply(0.16 * fhov),
-                            );
-                        }
-                        hp.circle_filled(
-                            pos2(thumb_x, bot_cy),
-                            tr,
-                            if !has_out {
-                                INK_DIM
-                            } else if out_muted {
-                                ALERT_RED
-                            } else {
-                                INK_PURE
-                            },
+                        // Compact Option A Detent Rail volume slider (shared across FirmX)
+                        let vol_target = if has_out { self.hs_snap.render_vol_pct as f32 / 100.0 } else { 0.0 };
+                        let vol_anim_id = ui.id().with("robx_top_vol_anim");
+                        let vol_disp = if sld_resp.dragged() {
+                            let _ = ctx.animate_value_with_time(vol_anim_id, vol_target, 0.0);
+                            vol_target
+                        } else {
+                            ctx.animate_value_with_time(vol_anim_id, vol_target, 0.085)
+                        };
+                        paint_detent_rail_mode(
+                            hp,
+                            track_l,
+                            track_r,
+                            bot_cy,
+                            2.5,
+                            10.6,
+                            vol_disp,
+                            None,
+                            false,
+                            has_out,
+                            fhov,
+                            out_muted,
                         );
 
                         // Click-to-type bare tabular volume number on bottom right (no % sign!)
@@ -2813,15 +2926,20 @@ impl FirmXApp {
                         };
                         hp.text(pos2(t1_x, cy + 5.5), egui::Align2::LEFT_CENTER, link_val, font_semi(14.5), if self.hs_snap.connected { INK_PURE } else { INK_DIM });
 
-                        // Segment 2: OUTPUT (Music-Reactive Speaker Cone + Bass/Mid/Treble Arcs)
+                        // Segment 2: OUTPUT (Option C · Music-Reactive Speaker Cone + smooth X transition)
+                        let hs_out_mute_t = ctx.animate_value_with_time(
+                            ui.id().with("hs_hud_out_mute_t"),
+                            if self.hs_snap.render_muted { 1.0 } else { 0.0 },
+                            0.28,
+                        );
                         draw_hud_output_icon(
                             hp,
                             pos2(r2.left() + 22.0, cy),
                             self.display_out_peak,
                             &self.display_spectrum,
                             self.hs_snap.render_vol_pct,
-                            self.hs_snap.render_muted || !self.hs_snap.connected,
-                            self.hs_snap.render_muted,
+                            !self.hs_snap.connected,
+                            hs_out_mute_t,
                         );
                         let t2_x = r2.left() + 42.0;
                         hp.text(pos2(t2_x, cy - 10.5), egui::Align2::LEFT_CENTER, "OUTPUT", font_med(8.8), lerp_color(INK_DIM, INK_HIGH, h2 * 0.75));
@@ -2839,17 +2957,28 @@ impl FirmXApp {
                             hp.text(pos2(t2_x + ow + 4.0, cy + 7.2), egui::Align2::LEFT_CENTER, format!("{:+.0} dB", self.hs_snap.render_vol_db), font_reg(9.6), INK_MID);
                         }
 
-                        // Segment 3: MICROPHONE (Reactive Capsule Mic Icon + Voice Pulse)
+                        // Segment 3: MICROPHONE (Option C · Broadcast Wave Arcs + Cutout Diagonal Slash transition)
                         let apo_ready = self.hs_snap.eq_apo.ready_for_render();
+                        let hs_mic_mute_t = ctx.animate_value_with_time(
+                            ui.id().with("hs_hud_mic_mute_t"),
+                            if self.hs_snap.capture_muted || !self.hs_snap.connected {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                            0.28,
+                        );
                         draw_hud_mic_icon(
                             hp,
-                            pos2(r3.left() + 21.0, cy),
+                            pos2(r3.left() + 20.0, cy),
                             self.display_mic_peak,
-                            self.hs_snap.capture_muted || !self.hs_snap.connected,
+                            hs_mic_mute_t,
                             apo_ready && self.hs_draft.mic_enc_enabled,
                             self.hs_snap.sidetone_active,
+                            ctx.input(|i| i.time) as f32,
+                            lerp_color(BG_CARD, BG_HOVER, h3 * 0.72),
                         );
-                        let t3_x = r3.left() + 38.0;
+                        let t3_x = r3.left() + 40.0;
                         hp.text(pos2(t3_x, cy - 10.5), egui::Align2::LEFT_CENTER, "MICROPHONE", font_med(8.8), lerp_color(INK_DIM, INK_HIGH, h3 * 0.75));
                         if apo_ready && self.hs_draft.mic_enc_enabled {
                             hp.text(pos2(r3.right() - 12.0, cy - 10.5), egui::Align2::RIGHT_CENTER, "ENC", font_med(8.8), INK_PURE);
@@ -3810,8 +3939,27 @@ impl FirmXApp {
                         };
                         if hk_resp.on_hover_text(hk_tip).clicked() {
                             self.about_open = false;
+                            self.overlay_open = false;
                             self.hotkeys_open = !self.hotkeys_open;
                             self.hotkeys_opened_at = Some(Instant::now());
+                        }
+                        let ov_resp = footer_action_button(
+                            ui,
+                            "Overlay",
+                            false,
+                            vec2(88.0, 26.0),
+                            draw_icon_overlay,
+                        );
+                        let ov_tip = if self.hs_draft.overlay.enabled {
+                            format!("System Overlay: {} ({}%)", self.hs_draft.overlay.style.title(), self.hs_draft.overlay.opacity_pct)
+                        } else {
+                            "Configure external always-on-top System Overlay (Paused)".to_string()
+                        };
+                        if ov_resp.on_hover_text(ov_tip).clicked() {
+                            self.about_open = false;
+                            self.hotkeys_open = false;
+                            self.overlay_open = !self.overlay_open;
+                            self.overlay_opened_at = Some(Instant::now());
                         }
                         let about_resp = footer_action_button(
                             ui,
@@ -3835,6 +3983,7 @@ impl FirmXApp {
                         };
                         if about_resp.on_hover_text(about_tip).clicked() {
                             self.hotkeys_open = false;
+                            self.overlay_open = false;
                             self.about_open = !self.about_open;
                             self.about_opened_at = Some(Instant::now());
                         }
@@ -3852,6 +4001,7 @@ impl FirmXApp {
                             .clicked()
                             {
                                 self.quitting.store(true, Ordering::SeqCst);
+                                crate::overlay::shutdown_overlay();
                                 self.send(UiCommand::Shutdown);
                                 self.send_hs(HeadsetCommand::Shutdown);
                                 if let Some(t) = &self.tray {
@@ -4463,11 +4613,20 @@ impl FirmXApp {
                     ui.horizontal(|ui| {
                         ui.label(txt_med("Blink speed", 12.0, INK_HIGH));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(txt_semi(
-                                format!("{} / 5", self.draft.dpi_led_speed),
-                                12.2,
-                                INK_PURE,
-                            ));
+                            if editable_num_chip_u8(
+                                ui,
+                                "mouse_blink_spd",
+                                &mut self.draft.dpi_led_speed,
+                                1,
+                                5,
+                                " / 5",
+                                46.0,
+                                20.0,
+                                true,
+                            ) {
+                                self.capture_mouse_led_revert();
+                                self.push_mouse_led_now();
+                            }
                         });
                     });
                     ui.add_space(4.0);
@@ -5889,11 +6048,20 @@ impl FirmXApp {
                     cols[1].horizontal(|ui| {
                         ui.label(txt_med("Debounce", 12.2, INK_HIGH));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(txt_semi(
-                                format!("{} ms", self.draft.debounce_ms),
-                                12.0,
-                                INK_PURE,
-                            ));
+                            if editable_num_chip_u8(
+                                ui,
+                                "mouse_debounce_ms",
+                                &mut self.draft.debounce_ms,
+                                0,
+                                20,
+                                " ms",
+                                48.0,
+                                20.0,
+                                true,
+                            ) {
+                                self.capture_lod_debounce_revert();
+                                self.push_tracking_now();
+                            }
                         });
                     });
                     cols[1].add_space(8.0);
@@ -6215,18 +6383,20 @@ impl FirmXApp {
                                         vec2(56.0, 22.0),
                                         Layout::right_to_left(Align::Center),
                                         |ui| {
-                                            ui.spacing_mut().interact_size.x = 52.0;
                                             let mut vx = self.draft.dpi_stages[active_idx].x;
-                                            let dr = ui.add(
-                                                egui::DragValue::new(&mut vx)
-                                                    .range(50..=26_000)
-                                                    .speed(50),
-                                            );
-                                            if dr.changed() {
+                                            if editable_num_chip_u16(
+                                                ui,
+                                                "dpi_split_x_chip",
+                                                &mut vx,
+                                                50,
+                                                26_000,
+                                                50,
+                                                52.0,
+                                                20.0,
+                                                true,
+                                            ) {
                                                 self.draft.dpi_stages[active_idx].x = snap_50(vx);
                                                 changed_here = true;
-                                            }
-                                            if dr.drag_stopped() || dr.lost_focus() {
                                                 released_here = true;
                                             }
                                         },
@@ -6253,18 +6423,20 @@ impl FirmXApp {
                                         vec2(56.0, 22.0),
                                         Layout::right_to_left(Align::Center),
                                         |ui| {
-                                            ui.spacing_mut().interact_size.x = 52.0;
                                             let mut vy = self.draft.dpi_stages[active_idx].y;
-                                            let dr = ui.add(
-                                                egui::DragValue::new(&mut vy)
-                                                    .range(50..=26_000)
-                                                    .speed(50),
-                                            );
-                                            if dr.changed() {
+                                            if editable_num_chip_u16(
+                                                ui,
+                                                "dpi_split_y_chip",
+                                                &mut vy,
+                                                50,
+                                                26_000,
+                                                50,
+                                                52.0,
+                                                20.0,
+                                                true,
+                                            ) {
                                                 self.draft.dpi_stages[active_idx].y = snap_50(vy);
                                                 changed_here = true;
-                                            }
-                                            if dr.drag_stopped() || dr.lost_focus() {
                                                 released_here = true;
                                             }
                                         },
@@ -6294,20 +6466,22 @@ impl FirmXApp {
                                 vec2(62.0, 22.0),
                                 Layout::right_to_left(Align::Center),
                                 |ui| {
-                                    ui.spacing_mut().interact_size.x = 56.0;
                                     let mut val = self.draft.dpi_stages[active_idx].x;
-                                    let dr = ui.add(
-                                        egui::DragValue::new(&mut val)
-                                            .range(50..=26_000)
-                                            .speed(50),
-                                    );
-                                    if dr.changed() {
+                                    if editable_num_chip_u16(
+                                        ui,
+                                        "dpi_unified_chip",
+                                        &mut val,
+                                        50,
+                                        26_000,
+                                        50,
+                                        56.0,
+                                        20.0,
+                                        true,
+                                    ) {
                                         let snapped = snap_50(val);
                                         self.draft.dpi_stages[active_idx].x = snapped;
                                         self.draft.dpi_stages[active_idx].y = snapped;
                                         changed_here = true;
-                                    }
-                                    if dr.drag_stopped() || dr.lost_focus() {
                                         released_here = true;
                                     }
                                 },
@@ -7154,10 +7328,11 @@ impl FirmXApp {
         let ease = ease_out_cubic(t);
         let screen = ctx.screen_rect();
 
-        // Invisible full-window click catcher so opening About never darkens the UI behind it
+        // Invisible full-window click catcher strictly BELOW the modal card (Order::Middle < Foreground)
+        // so opening About never darkens the UI and clicks inside the modal are never swallowed.
         let mut close_clicked = false;
         egui::Area::new(egui::Id::new("firmx_about_backdrop"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let resp = ui.allocate_exact_size(screen.size(), Sense::click()).1;
@@ -7186,7 +7361,7 @@ impl FirmXApp {
                     .fill(BG_CARD)
                     .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                     .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::same(22))
+                    .inner_margin(Margin::same(20))
                     .shadow(egui::Shadow {
                         offset: [0, 14],
                         blur: 36,
@@ -7450,6 +7625,7 @@ impl FirmXApp {
                                 shift,
                                 win: false,
                                 vk,
+                                notify: true,
                             });
                             break;
                         }
@@ -7460,6 +7636,11 @@ impl FirmXApp {
                 self.hotkey_capture_key = None;
             } else if let Some(binding) = captured {
                 self.hotkey_capture_key = None;
+                let prev_notify = self.hs_draft.hotkey_for(&cap_key).notify;
+                let binding = crate::audio_dsp::HotkeyBinding {
+                    notify: prev_notify,
+                    ..binding
+                };
                 self.hs_draft.hotkeys.insert(cap_key.clone(), binding);
                 self.send_hs(HeadsetCommand::SetHotkeyBinding {
                     key: cap_key,
@@ -7483,7 +7664,7 @@ impl FirmXApp {
 
         let mut close_clicked = false;
         egui::Area::new(egui::Id::new("firmx_hotkeys_backdrop"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let resp = ui.allocate_exact_size(screen.size(), Sense::click()).1;
@@ -7514,7 +7695,7 @@ impl FirmXApp {
                     .fill(BG_CARD)
                     .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                     .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::same(22))
+                    .inner_margin(Margin::same(20))
                     .shadow(egui::Shadow {
                         offset: [0, 14],
                         blur: 36,
@@ -7575,11 +7756,11 @@ impl FirmXApp {
                             });
                         });
 
-                        ui.add_space(14.0);
+                        ui.add_space(10.0);
                         for group_name in ["ROBX AUDIO", "AJ139 PRO 4K MOUSE", "HEADPHONES & SYSTEM"] {
                             inset_system_card(ui, |ui| {
                                 ui.label(txt_med(group_name, 9.8, INK_DIM));
-                                ui.add_space(7.0);
+                                ui.add_space(5.0);
                                 let mut row_i = 0usize;
                                 for spec in crate::audio_dsp::HOTKEY_SPECS
                                     .iter()
@@ -7587,7 +7768,7 @@ impl FirmXApp {
                                 {
                                     if row_i > 0 {
                                         let (dr, _) = ui.allocate_exact_size(
-                                            vec2(ui.available_width(), 5.0),
+                                            vec2(ui.available_width(), 4.0),
                                             Sense::hover(),
                                         );
                                         ui.painter().line_segment(
@@ -7607,6 +7788,58 @@ impl FirmXApp {
                                             ui.label(txt_reg(spec.label, 11.2, INK_HIGH));
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                 ui.spacing_mut().item_spacing.x = 6.0;
+                                                // Per-hotkey notification bell toggle (centered cleanly)
+                                                let (br, bresp) = ui.allocate_exact_size(
+                                                    vec2(22.0, 22.0),
+                                                    Sense::click(),
+                                                );
+                                                let bhov = bresp.hovered();
+                                                if bhov {
+                                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                }
+                                                let b_fill = if bind.notify {
+                                                    Color32::from_white_alpha(if bhov { 28 } else { 18 })
+                                                } else if bhov {
+                                                    BG_HOVER
+                                                } else {
+                                                    BG_VOID
+                                                };
+                                                let b_stroke = if bind.notify {
+                                                    BORDER_SUB
+                                                } else {
+                                                    BORDER_HAIR
+                                                };
+                                                ui.painter().rect_filled(br, CornerRadius::same(6), b_fill);
+                                                ui.painter().rect_stroke(
+                                                    br,
+                                                    CornerRadius::same(6),
+                                                    Stroke::new(0.9_f32, b_stroke),
+                                                    StrokeKind::Inside,
+                                                );
+                                                draw_icon_bell(
+                                                    ui.painter(),
+                                                    br.center(),
+                                                    if bind.notify { INK_PURE } else { INK_DIM },
+                                                    !bind.notify,
+                                                );
+                                                let b_tip = if bind.notify {
+                                                    "Notification ON (click to silence this hotkey)"
+                                                } else {
+                                                    "Notification OFF (click to notify when pressed)"
+                                                };
+                                                if bresp.on_hover_text(b_tip).clicked() {
+                                                    let updated = crate::audio_dsp::HotkeyBinding {
+                                                        notify: !bind.notify,
+                                                        ..bind
+                                                    };
+                                                    self.hs_draft
+                                                        .hotkeys
+                                                        .insert(spec.key.to_string(), updated);
+                                                    self.send_hs(HeadsetCommand::SetHotkeyBinding {
+                                                        key: spec.key.to_string(),
+                                                        binding: updated,
+                                                    });
+                                                }
                                                 let parts = bind.display_parts();
                                                 let pill_label = if capturing {
                                                     "Press keys...".to_string()
@@ -7689,13 +7922,20 @@ impl FirmXApp {
                                                     ui.painter().rect_stroke(cr, CornerRadius::same(4), Stroke::new(0.8_f32, ALERT_RED.gamma_multiply(0.8)), StrokeKind::Inside);
                                                     ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, tag, font_semi(7.8), ALERT_RED);
                                                     let _ = cresp.on_hover_text(tip_cf);
+                                                } else if let Some(warn) = bind.common_app_warning() {
+                                                    let amber = Color32::from_rgb(245, 190, 88);
+                                                    let (wr, wresp) = ui.allocate_exact_size(vec2(38.0, 16.0), Sense::hover());
+                                                    ui.painter().rect_filled(wr, CornerRadius::same(4), amber.gamma_multiply(0.14));
+                                                    ui.painter().rect_stroke(wr, CornerRadius::same(4), Stroke::new(0.8_f32, amber.gamma_multiply(0.65)), StrokeKind::Inside);
+                                                    ui.painter().text(wr.center(), egui::Align2::CENTER_CENTER, "CLASH", font_semi(7.4), amber);
+                                                    let _ = wresp.on_hover_text(warn);
                                                 }
                                             });
                                         },
                                     );
                                 }
                             });
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                         }
 
                         if !conflicts.is_empty() {
@@ -7707,39 +7947,44 @@ impl FirmXApp {
                                 10.2,
                                 ALERT_RED,
                             ));
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                         }
 
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let mut hk_on = self.hs_draft.global_hotkeys_enabled;
-                            if pill_toggle_sm(ui, &mut hk_on).changed() {
-                                self.hs_draft.global_hotkeys_enabled = hk_on;
-                                self.send_hs(HeadsetCommand::SetGlobalHotkeysEnabled(hk_on));
-                            }
-                            ui.add_space(7.0);
-                            ui.label(txt_med(
-                                if hk_on {
-                                    "Global hotkeys active"
-                                } else {
-                                    "Global hotkeys paused"
-                                },
-                                11.2,
-                                if hk_on { INK_PURE } else { INK_DIM },
-                            ));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if outline_button(ui, "Close", vec2(74.0, 28.0)).clicked() {
-                                    close_clicked = true;
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_min_height(30.0);
+                                let mut hk_on = self.hs_draft.global_hotkeys_enabled;
+                                if pill_toggle_sm(ui, &mut hk_on).changed() {
+                                    self.hs_draft.global_hotkeys_enabled = hk_on;
+                                    self.send_hs(HeadsetCommand::SetGlobalHotkeysEnabled(hk_on));
                                 }
-                                if outline_button(ui, "Reset Defaults", vec2(104.0, 28.0))
-                                    .on_hover_text("Restore all 10 shortcuts to their default key combinations")
-                                    .clicked()
-                                {
-                                    reset_defaults = true;
-                                }
-                            });
-                        });
+                                ui.add_space(7.0);
+                                ui.label(txt_med(
+                                    if hk_on {
+                                        "Global hotkeys active"
+                                    } else {
+                                        "Global hotkeys paused"
+                                    },
+                                    11.2,
+                                    if hk_on { INK_PURE } else { INK_DIM },
+                                ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if outline_button(ui, "Close", vec2(74.0, 28.0)).clicked() {
+                                        close_clicked = true;
+                                    }
+                                    if outline_button(ui, "Reset Defaults", vec2(104.0, 28.0))
+                                        .on_hover_text("Restore all 11 conflict-free default shortcuts")
+                                        .clicked()
+                                    {
+                                        reset_defaults = true;
+                                    }
+                                });
+                            },
+                        );
                     });
             });
 
@@ -7752,6 +7997,561 @@ impl FirmXApp {
         if close_clicked {
             self.hotkey_capture_key = None;
             self.hotkeys_open = false;
+        }
+    }
+
+    fn build_overlay_preview_ev(&self, ov: crate::audio_dsp::OverlaySettings) -> crate::overlay::OverlayEvent {
+        match self.overlay_test_idx % 4 {
+            0 => crate::overlay::OverlayEvent {
+                title: "Output Volume".to_string(),
+                subtitle: "Studio Pro 2.4G".to_string(),
+                badge: format!("{}%", self.hs_snap.render_vol_pct),
+                progress: Some(self.hs_snap.render_vol_pct as f32 / 100.0),
+                icon: crate::overlay::OverlayIcon::Speaker,
+                dot_color: None,
+                alert: false,
+                settings: crate::audio_dsp::OverlaySettings { enabled: true, ..ov },
+            },
+            1 => crate::overlay::OverlayEvent {
+                title: "Rob3D".to_string(),
+                subtitle: self.hs_draft.surround_mode.short_label().to_string(),
+                badge: if self.hs_draft.surround_mode == crate::audio_dsp::SurroundMode::Off {
+                    "2.0".to_string()
+                } else {
+                    "7.1".to_string()
+                },
+                progress: None,
+                icon: crate::overlay::OverlayIcon::Rob3D,
+                dot_color: None,
+                alert: false,
+                settings: crate::audio_dsp::OverlaySettings { enabled: true, ..ov },
+            },
+            2 => crate::overlay::OverlayEvent {
+                title: "Microphone".to_string(),
+                subtitle: "Muted".to_string(),
+                badge: "MUTE".to_string(),
+                progress: None,
+                icon: crate::overlay::OverlayIcon::MicMuted,
+                dot_color: None,
+                alert: true,
+                settings: crate::audio_dsp::OverlaySettings { enabled: true, ..ov },
+            },
+            _ => {
+                let st_idx = (self.draft.dpi_active as usize).min(self.draft.dpi_stages.len().saturating_sub(1));
+                let st_rgb = self.draft.dpi_stages.get(st_idx).map(|d| d.color).unwrap_or([255, 255, 255]);
+                let st_dpi = self.draft.dpi_stages.get(st_idx).map(|d| d.x).unwrap_or(16000);
+                crate::overlay::OverlayEvent {
+                    title: "AJ139 Pro 4K".to_string(),
+                    subtitle: format!("DPI Stage {}", st_idx + 1),
+                    badge: format!("{st_dpi}"),
+                    progress: None,
+                    icon: crate::overlay::OverlayIcon::Dpi,
+                    dot_color: Some(st_rgb),
+                    alert: false,
+                    settings: crate::audio_dsp::OverlaySettings { enabled: true, ..ov },
+                }
+            }
+        }
+    }
+
+    fn sync_overlay_pin(&mut self) {
+        if self.overlay_open && self.overlay_pin_preview && self.hs_draft.overlay.enabled {
+            let st_idx = (self.draft.dpi_active as usize).min(self.draft.dpi_stages.len().saturating_sub(1));
+            let st_rgb = self.draft.dpi_stages.get(st_idx).map(|d| d.color).unwrap_or([255, 255, 255]);
+            let st_dpi = self.draft.dpi_stages.get(st_idx).map(|d| d.x).unwrap_or(16000);
+            crate::overlay::update_mouse_led_rgb(st_rgb);
+            let sig = (
+                self.hs_draft.overlay,
+                self.overlay_test_idx % 4,
+                self.hs_snap.render_vol_pct,
+                self.hs_draft.surround_mode,
+                st_dpi,
+                st_rgb,
+            );
+            if self.overlay_last_pinned != Some(sig) {
+                let ev = self.build_overlay_preview_ev(self.hs_draft.overlay);
+                crate::overlay::set_pinned(Some(ev));
+                self.overlay_last_pinned = Some(sig);
+            }
+        } else if self.overlay_last_pinned.is_some() {
+            crate::overlay::set_pinned(None);
+            self.overlay_last_pinned = None;
+        }
+    }
+
+    fn ui_overlay_modal(&mut self, ctx: &egui::Context) {
+        if !self.overlay_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.overlay_open = false;
+            return;
+        }
+        let t = self
+            .overlay_opened_at
+            .map(|o| (o.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+        let ease = ease_out_cubic(t);
+        let screen = ctx.screen_rect();
+        let mut close_clicked = false;
+        egui::Area::new(egui::Id::new("firmx_overlay_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                if ui.allocate_exact_size(screen.size(), Sense::click()).1.clicked() {
+                    close_clicked = true;
+                }
+            });
+
+        let slide_y = (1.0 - ease) * 10.0;
+        let card_w = 560.0_f32.min((screen.width() - 40.0).max(380.0));
+        let mut ov = self.hs_draft.overlay;
+        let mut changed = false;
+        let mut cycle_preview = false;
+        let mut reset_defaults = false;
+
+        egui::Area::new(egui::Id::new("firmx_overlay_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, slide_y))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::same(22))
+                    .shadow(egui::Shadow {
+                        offset: [0, 14],
+                        blur: 36,
+                        spread: 0,
+                        color: Color32::from_black_alpha(190),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 44.0);
+                        ui.horizontal(|ui| {
+                            let (br, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+                            ui.painter().rect_filled(br, CornerRadius::same(10), BG_TRACK);
+                            ui.painter().rect_stroke(br, CornerRadius::same(10), Stroke::new(1.0_f32, BORDER_STRONG), StrokeKind::Inside);
+                            draw_icon_overlay(ui.painter(), br.center(), INK_PURE);
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(txt_semi("System Overlay", 16.5, INK_PURE));
+                                ui.label(txt_reg(
+                                    "Click-through always-on-top OSD for games & desktop",
+                                    10.8,
+                                    INK_MID,
+                                ));
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let (xr, xresp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                                if xresp.hovered() {
+                                    ui.painter().rect_filled(xr, CornerRadius::same(6), BG_HOVER);
+                                }
+                                let xc = xr.center();
+                                let xcol = if xresp.hovered() { INK_PURE } else { INK_DIM };
+                                ui.painter().line_segment([pos2(xc.x - 4.0, xc.y - 4.0), pos2(xc.x + 4.0, xc.y + 4.0)], Stroke::new(1.4_f32, xcol));
+                                ui.painter().line_segment([pos2(xc.x + 4.0, xc.y - 4.0), pos2(xc.x - 4.0, xc.y + 4.0)], Stroke::new(1.4_f32, xcol));
+                                if xresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    close_clicked = true;
+                                }
+                                if pill_toggle_sm(ui, &mut ov.enabled)
+                                    .on_hover_text("Enable or disable System Overlay")
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+                        ui.add_enabled_ui(ov.enabled, |ui| {
+                        inset_system_card(ui, |ui| {
+                            ui.label(txt_med("OVERLAY STYLE & POSITION", 9.8, if ov.enabled { INK_DIM } else { Color32::from_white_alpha(58) }));
+                            ui.add_space(6.0);
+                            let total_w = ui.available_width();
+                            let pos_grid_w = 112.0_f32;
+                            let styles_w = (total_w - pos_grid_w - 10.0).max(220.0);
+                            let gap = 6.0_f32;
+                            let cell_w = ((styles_w - gap) * 0.5).floor();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(styles_w);
+                                    ui.set_max_width(styles_w);
+                                    ui.spacing_mut().item_spacing.y = gap;
+                                    for pair in crate::audio_dsp::OverlayStyle::ALL.chunks(2) {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            for &st in pair {
+                                                let active = ov.style == st;
+                                                let (sr, sresp) = ui.allocate_exact_size(vec2(cell_w, 46.0), Sense::click());
+                                                let hov = ov.enabled && sresp.hovered();
+                                                if hov {
+                                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                }
+                                                let style_fill = if !ov.enabled {
+                                                    Color32::from_rgb(13, 14, 18)
+                                                } else if active {
+                                                    Color32::from_rgb(24, 26, 34)
+                                                } else if hov {
+                                                    BG_HOVER
+                                                } else {
+                                                    BG_VOID
+                                                };
+                                                let style_brd = if !ov.enabled {
+                                                    Color32::from_white_alpha(18)
+                                                } else if active {
+                                                    INK_PURE
+                                                } else if hov {
+                                                    BORDER_STRONG
+                                                } else {
+                                                    BORDER_HAIR
+                                                };
+                                                ui.painter().rect_filled(sr, CornerRadius::same(9), style_fill);
+                                                ui.painter().rect_stroke(sr, CornerRadius::same(9), Stroke::new(1.0_f32, style_brd), StrokeKind::Inside);
+                                                ui.painter().text(
+                                                    pos2(sr.center().x, sr.center().y - 7.5),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    st.title(),
+                                                    font_semi(11.0),
+                                                    if !ov.enabled { Color32::from_white_alpha(66) } else if active { INK_PURE } else { INK_HIGH },
+                                                );
+                                                ui.painter().text(
+                                                    pos2(sr.center().x, sr.center().y + 8.5),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    st.desc(),
+                                                    font_reg(9.2),
+                                                    if ov.enabled { INK_DIM } else { Color32::from_white_alpha(44) },
+                                                );
+                                                if ov.enabled && sresp.clicked() {
+                                                    ov.style = st;
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+
+                                // Compact 3x3 screen position anchor picker (center empty for crosshair safety)
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(pos_grid_w);
+                                    ui.set_max_width(pos_grid_w);
+                                    let rows: [[Option<crate::audio_dsp::OverlayPosition>; 3]; 3] = [
+                                        [
+                                            Some(crate::audio_dsp::OverlayPosition::TopLeft),
+                                            Some(crate::audio_dsp::OverlayPosition::TopCenter),
+                                            Some(crate::audio_dsp::OverlayPosition::TopRight),
+                                        ],
+                                        [
+                                            Some(crate::audio_dsp::OverlayPosition::MidLeft),
+                                            None,
+                                            Some(crate::audio_dsp::OverlayPosition::MidRight),
+                                        ],
+                                        [
+                                            Some(crate::audio_dsp::OverlayPosition::BottomLeft),
+                                            Some(crate::audio_dsp::OverlayPosition::BottomCenter),
+                                            Some(crate::audio_dsp::OverlayPosition::BottomRight),
+                                        ],
+                                    ];
+                                    let p_gap = 4.0_f32;
+                                    let p_w = ((pos_grid_w - p_gap * 2.0) / 3.0).floor();
+                                    let p_h = 30.0_f32;
+                                    ui.spacing_mut().item_spacing.y = p_gap;
+                                    for row in rows {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = p_gap;
+                                            for cell in row {
+                                                let (pr, presp) = ui.allocate_exact_size(vec2(p_w, p_h), if cell.is_some() { Sense::click() } else { Sense::hover() });
+                                                if let Some(pos_opt) = cell {
+                                                    let active = ov.position == pos_opt;
+                                                    let hov = ov.enabled && presp.hovered();
+                                                    if hov {
+                                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                    }
+                                                    ui.painter().rect_filled(
+                                                        pr,
+                                                        CornerRadius::same(6),
+                                                        if !ov.enabled {
+                                                            Color32::from_rgb(13, 14, 18)
+                                                        } else if active {
+                                                            INK_PURE
+                                                        } else if hov {
+                                                            BG_HOVER
+                                                        } else {
+                                                            BG_VOID
+                                                        },
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        pr,
+                                                        CornerRadius::same(6),
+                                                        Stroke::new(
+                                                            0.9_f32,
+                                                            if !ov.enabled {
+                                                                Color32::from_white_alpha(18)
+                                                            } else if active {
+                                                                INK_PURE
+                                                            } else if hov {
+                                                                BORDER_STRONG
+                                                            } else {
+                                                                BORDER_HAIR
+                                                            },
+                                                        ),
+                                                        StrokeKind::Inside,
+                                                    );
+                                                    ui.painter().text(
+                                                        pr.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        pos_opt.short_label(),
+                                                        font_semi(8.6),
+                                                        if !ov.enabled {
+                                                            Color32::from_white_alpha(52)
+                                                        } else if active {
+                                                            INK_ON_LIGHT
+                                                        } else {
+                                                            INK_DIM
+                                                        },
+                                                    );
+                                                    if ov.enabled && presp.on_hover_text(pos_opt.label()).clicked() {
+                                                        ov.position = pos_opt;
+                                                        changed = true;
+                                                    }
+                                                } else {
+                                                    ui.painter().circle_filled(pr.center(), 2.2, BORDER_SUB);
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        inset_system_card(ui, |ui| {
+                            ui.add_enabled_ui(ov.enabled, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.columns(2, |cols| {
+                                    cols[0].horizontal(|ui| {
+                                        ui.label(txt_med("Opacity", 11.2, INK_HIGH));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if editable_num_chip_u8(
+                                                ui,
+                                                "ov_opacity_chip",
+                                                &mut ov.opacity_pct,
+                                                50,
+                                                100,
+                                                "%",
+                                                46.0,
+                                                20.0,
+                                                ov.enabled,
+                                            ) {
+                                                changed = true;
+                                            }
+                                        });
+                                    });
+                                    if mono_slider_u8(&mut cols[0], &mut ov.opacity_pct, 50, 100).changed() {
+                                        changed = true;
+                                    }
+
+                                    let mut dur_s = ov.duration_ds as f32 * 0.1;
+                                    let dur_lbl = format!("{dur_s:.1}s");
+                                    cols[1].horizontal(|ui| {
+                                        ui.label(txt_med("Duration", 11.2, INK_HIGH));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if editable_num_chip_f32(
+                                                ui,
+                                                "ov_dur_chip",
+                                                &mut dur_s,
+                                                1.0,
+                                                5.0,
+                                                0.2,
+                                                1,
+                                                &dur_lbl,
+                                                46.0,
+                                                20.0,
+                                                ov.enabled,
+                                            ) {
+                                                ov.duration_ds = (dur_s * 10.0).round().clamp(10.0, 50.0) as u8;
+                                                changed = true;
+                                            }
+                                        });
+                                    });
+                                    let mut dur_ds_u8 = ov.duration_ds;
+                                    if mono_slider_u8(&mut cols[1], &mut dur_ds_u8, 10, 50).changed() {
+                                        ov.duration_ds = dur_ds_u8;
+                                        changed = true;
+                                    }
+                                });
+
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(txt_med("Size", 11.2, INK_HIGH));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if editable_num_chip_u8(
+                                            ui,
+                                            "ov_scale_chip",
+                                            &mut ov.scale_pct,
+                                            75,
+                                            140,
+                                            "%",
+                                            48.0,
+                                            20.0,
+                                            ov.enabled,
+                                        ) {
+                                            changed = true;
+                                        }
+                                    });
+                                });
+                                if mono_slider_u8(ui, &mut ov.scale_pct, 75, 140).changed() {
+                                    changed = true;
+                                }
+
+                                ui.add_space(5.0);
+                                ui.columns(2, |cols| {
+                                    let ox_lbl = if ov.offset_x > 0 {
+                                        format!("+{}px", ov.offset_x)
+                                    } else {
+                                        format!("{}px", ov.offset_x)
+                                    };
+                                    cols[0].horizontal(|ui| {
+                                        ui.label(txt_med("Offset X", 11.2, INK_HIGH));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if editable_num_chip_i16(
+                                                ui,
+                                                "ov_offset_x_chip",
+                                                &mut ov.offset_x,
+                                                -240,
+                                                240,
+                                                &ox_lbl,
+                                                52.0,
+                                                20.0,
+                                                ov.enabled,
+                                            ) {
+                                                changed = true;
+                                            }
+                                        });
+                                    });
+                                    if mono_slider_i16(&mut cols[0], &mut ov.offset_x, -240, 240).changed() {
+                                        changed = true;
+                                    }
+
+                                    let oy_lbl = if ov.offset_y > 0 {
+                                        format!("+{}px", ov.offset_y)
+                                    } else {
+                                        format!("{}px", ov.offset_y)
+                                    };
+                                    cols[1].horizontal(|ui| {
+                                        ui.label(txt_med("Offset Y", 11.2, INK_HIGH));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if editable_num_chip_i16(
+                                                ui,
+                                                "ov_offset_y_chip",
+                                                &mut ov.offset_y,
+                                                -240,
+                                                240,
+                                                &oy_lbl,
+                                                52.0,
+                                                20.0,
+                                                ov.enabled,
+                                            ) {
+                                                changed = true;
+                                            }
+                                        });
+                                    });
+                                    if mono_slider_i16(&mut cols[1], &mut ov.offset_y, -240, 240).changed() {
+                                        changed = true;
+                                    }
+                                });
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        inset_system_card(ui, |ui| {
+                            ui.label(txt_med("SHOW OVERLAY FOR", 9.8, if ov.enabled { INK_DIM } else { Color32::from_white_alpha(58) }));
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let cw = ((ui.available_width() - 12.0) / 3.0).floor();
+                                if chip_button(ui, "Volume", ov.show_volume, vec2(cw, 26.0)).clicked() {
+                                    ov.show_volume = !ov.show_volume;
+                                    changed = true;
+                                }
+                                if chip_button(ui, "Audio / Mic", ov.show_toggles, vec2(cw, 26.0)).clicked() {
+                                    ov.show_toggles = !ov.show_toggles;
+                                    changed = true;
+                                }
+                                if chip_button(ui, "Mouse", ov.show_mouse, vec2(cw, 26.0)).clicked() {
+                                    ov.show_mouse = !ov.show_mouse;
+                                    changed = true;
+                                }
+                            });
+                        });
+                        });
+
+                        ui.add_space(10.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_min_height(30.0);
+                                ui.add_enabled_ui(ov.enabled, |ui| {
+                                    let pin_lbl = if self.overlay_pin_preview { "Pin: On" } else { "Pin: Off" };
+                                    if chip_button(ui, pin_lbl, self.overlay_pin_preview && ov.enabled, vec2(74.0, 28.0))
+                                        .on_hover_text("Keep the overlay pinned visibly while customizing; turn off to customize with timed Test Overlay previews")
+                                        .clicked()
+                                    {
+                                        self.overlay_pin_preview = !self.overlay_pin_preview;
+                                    }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if outline_button(ui, "Close", vec2(66.0, 28.0)).clicked() {
+                                        close_clicked = true;
+                                    }
+                                    ui.add_enabled_ui(ov.enabled, |ui| {
+                                        if outline_button(ui, "Test Overlay", vec2(96.0, 28.0))
+                                            .on_hover_text(if self.overlay_pin_preview {
+                                                "Cycle pinned preview sample (Volume / Rob3D / Mic / AJ139 DPI)"
+                                            } else {
+                                                "Fire a timed preview overlay with your current settings"
+                                            })
+                                            .clicked()
+                                        {
+                                            cycle_preview = true;
+                                        }
+                                        if outline_button(ui, "Reset Defaults", vec2(106.0, 28.0))
+                                            .on_hover_text("Reset style, position, opacity, duration, size, offsets, and categories")
+                                            .clicked()
+                                        {
+                                            reset_defaults = true;
+                                        }
+                                    });
+                                });
+                            },
+                        );
+                    });
+            });
+
+        if reset_defaults {
+            ov = crate::audio_dsp::OverlaySettings::default();
+            changed = true;
+        }
+        if changed {
+            self.hs_draft.overlay = ov;
+            self.send_hs(HeadsetCommand::SetOverlaySettings(ov));
+        }
+        if cycle_preview {
+            self.overlay_test_idx = self.overlay_test_idx.wrapping_add(1);
+            if !self.overlay_pin_preview || !ov.enabled {
+                let ev = self.build_overlay_preview_ev(ov);
+                crate::overlay::show_overlay(ev);
+            }
+        }
+        if close_clicked {
+            self.overlay_open = false;
         }
     }
 
@@ -7872,7 +8672,23 @@ impl FirmXApp {
             ui.horizontal(|ui| {
                 ui.label(txt_med("Mouse pointer speed", 13.0, INK_PURE));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(txt_semi(format!("{spd} / 20"), 12.2, INK_PURE));
+                    if editable_num_chip_u8(
+                        ui,
+                        "win_pointer_spd_chip",
+                        &mut spd,
+                        1,
+                        20,
+                        " / 20",
+                        50.0,
+                        20.0,
+                        true,
+                    ) {
+                        self.win_pointer.pointer_speed = spd;
+                        if let Some(client) = &self.win_pointer_client {
+                            client.set_pointer_speed(spd);
+                        }
+                        self.show_toast(format!("Pointer speed set to {spd} / 20."), false);
+                    }
                     ui.add_space(8.0);
                     ui.label(txt_reg(notch_hint, 10.6, INK_DIM));
                 });
@@ -8448,6 +9264,7 @@ impl eframe::App for FirmXApp {
                 || self.display_mic_peak > 0.001
                 || target_out > 0.001
                 || target_mic > 0.001
+                || self.hs_snap.sidetone_active
                 || spec_moving
                 || app_meters_moving);
         self.ui_device_rail(ctx);
@@ -8560,6 +9377,8 @@ impl eframe::App for FirmXApp {
         self.ui_robx_overlays(ctx);
         self.ui_about_modal(ctx);
         self.ui_hotkeys_modal(ctx);
+        self.ui_overlay_modal(ctx);
+        self.sync_overlay_pin();
         self.ui_floating_toast(ctx);
         self.last_frame_at = Instant::now();
 
@@ -9164,8 +9983,11 @@ fn footer_action_button(
 
 pub(crate) fn chip_button(ui: &mut Ui, label: &str, active: bool, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
     let p = ui.painter();
-    let (fill, stroke, ink) = if active {
+    let (fill, stroke, ink) = if !enabled {
+        (Color32::from_rgb(16, 17, 21), Color32::from_white_alpha(18), Color32::from_white_alpha(62))
+    } else if active {
         (INK_PURE, INK_PURE, INK_ON_LIGHT)
     } else if resp.hovered() {
         (BG_HOVER, BORDER_STRONG, INK_PURE)
@@ -9335,7 +10157,7 @@ fn sensor_tuning_tile(ui: &mut Ui, label: &str, desc: &str, value: &mut bool) ->
     changed
 }
 
-/// Compact inline editable percentage box (click to type or drag smoothly).
+/// Compact inline editable percentage box matching the unified FirmX chip style.
 fn editable_pct_box(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash,
@@ -9343,17 +10165,403 @@ fn editable_pct_box(
     min: u8,
     max: u8,
 ) -> Response {
-    ui.push_id(id_salt, |ui| {
-        ui.add_sized(
-            vec2(54.0, 20.0),
-            egui::DragValue::new(val)
-                .range(min..=max)
-                .suffix("%")
-                .speed(0.5)
-                .clamp_existing_to_range(true),
-        )
-    })
-    .inner
+    let mut changed = false;
+    let r = ui
+        .push_id(id_salt, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(vec2(48.0, 20.0), Sense::hover());
+            let mut inner_changed = false;
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+                inner_changed = editable_num_chip_u8(
+                    ui,
+                    "inner",
+                    val,
+                    min,
+                    max,
+                    "%",
+                    48.0,
+                    20.0,
+                    ui.is_enabled(),
+                );
+            });
+            changed = inner_changed;
+            resp
+        })
+        .inner;
+    if changed {
+        let mut mr = r;
+        mr.mark_changed();
+        return mr;
+    }
+    r
+}
+
+/// Shared clickable value textbox chip used consistently across all FirmX sliders.
+/// Returns `true` when the user commits a new value via Enter, click-outside, blur, or scroll.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn editable_num_chip_u8(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    val: &mut u8,
+    min: u8,
+    max: u8,
+    suffix: &str,
+    w: f32,
+    h: f32,
+    enabled: bool,
+) -> bool {
+    let mut tmp = *val as f32;
+    let disp = format!("{}{suffix}", *val);
+    if editable_num_chip_core(
+        ui,
+        id_salt,
+        &mut tmp,
+        min as f32,
+        max as f32,
+        1.0,
+        0,
+        &disp,
+        w,
+        h,
+        enabled,
+    ) {
+        let next = tmp.round().clamp(min as f32, max as f32) as u8;
+        if next != *val {
+            *val = next;
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn editable_num_chip_u16(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    val: &mut u16,
+    min: u16,
+    max: u16,
+    step: u16,
+    w: f32,
+    h: f32,
+    enabled: bool,
+) -> bool {
+    let mut tmp = *val as f32;
+    let disp = format!("{}", *val);
+    if editable_num_chip_core(
+        ui,
+        id_salt,
+        &mut tmp,
+        min as f32,
+        max as f32,
+        step as f32,
+        0,
+        &disp,
+        w,
+        h,
+        enabled,
+    ) {
+        let next = tmp.round().clamp(min as f32, max as f32) as u16;
+        if next != *val {
+            *val = next;
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn editable_num_chip_i16(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    val: &mut i16,
+    min: i16,
+    max: i16,
+    display_text: &str,
+    w: f32,
+    h: f32,
+    enabled: bool,
+) -> bool {
+    let mut tmp = *val as f32;
+    if editable_num_chip_core(
+        ui,
+        id_salt,
+        &mut tmp,
+        min as f32,
+        max as f32,
+        2.0,
+        0,
+        display_text,
+        w,
+        h,
+        enabled,
+    ) {
+        let next = tmp.round().clamp(min as f32, max as f32) as i16;
+        if next != *val {
+            *val = next;
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn editable_num_chip_i8(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    val: &mut i8,
+    min: i8,
+    max: i8,
+    display_text: &str,
+    w: f32,
+    h: f32,
+    enabled: bool,
+) -> bool {
+    let mut tmp = *val as f32;
+    if editable_num_chip_core(
+        ui,
+        id_salt,
+        &mut tmp,
+        min as f32,
+        max as f32,
+        1.0,
+        0,
+        display_text,
+        w,
+        h,
+        enabled,
+    ) {
+        let next = tmp.round().clamp(min as f32, max as f32) as i8;
+        if next != *val {
+            *val = next;
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn editable_num_chip_f32(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    val: &mut f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    decimals: usize,
+    display_text: &str,
+    w: f32,
+    h: f32,
+    enabled: bool,
+) -> bool {
+    let mut tmp = *val;
+    if editable_num_chip_core(
+        ui,
+        id_salt,
+        &mut tmp,
+        min,
+        max,
+        step,
+        decimals,
+        display_text,
+        w,
+        h,
+        enabled,
+    ) {
+        let scale = 10_f32.powi(decimals as i32);
+        let next = (tmp * scale).round() / scale;
+        let next = next.clamp(min, max);
+        if (next - *val).abs() > 1e-4 {
+            *val = next;
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn editable_num_chip_core(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    val: &mut f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    decimals: usize,
+    display_text: &str,
+    w: f32,
+    h: f32,
+    enabled: bool,
+) -> bool {
+    let base_id = ui.id().with(id_salt);
+    let edit_id = base_id.with("editing");
+    let buf_id = base_id.with("buf");
+    let open_id = base_id.with("open");
+    let te_id = base_id.with("te");
+    let (chip_r, chip_sense) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let mut editing = ui.ctx().data(|d| d.get_temp::<bool>(edit_id).unwrap_or(false));
+    if !enabled {
+        editing = false;
+    }
+    if !editing {
+        let hovered = enabled && chip_sense.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        let cp = ui.painter();
+        // Option B · Ghost Underline Value (frameless at rest, neutral FirmX gray hover wash)
+        if hovered {
+            cp.rect_filled(
+                chip_r,
+                CornerRadius {
+                    nw: 4,
+                    ne: 4,
+                    sw: 0,
+                    se: 0,
+                },
+                Color32::from_white_alpha(14),
+            );
+        }
+        let ul_col = if hovered {
+            Color32::from_white_alpha(145)
+        } else if enabled {
+            Color32::from_white_alpha(38)
+        } else {
+            Color32::from_white_alpha(14)
+        };
+        let ul_w = if hovered { 1.4_f32 } else { 1.0_f32 };
+        cp.line_segment(
+            [
+                pos2(chip_r.left() + 3.0, chip_r.bottom() - 1.0),
+                pos2(chip_r.right() - 3.0, chip_r.bottom() - 1.0),
+            ],
+            Stroke::new(ul_w, ul_col),
+        );
+        cp.text(
+            chip_r.center() - vec2(0.0, 0.5),
+            egui::Align2::CENTER_CENTER,
+            display_text,
+            font_semi(10.4),
+            if enabled || hovered { INK_PURE } else { INK_DIM },
+        );
+        if enabled && chip_sense.clicked() {
+            let init_txt = if decimals == 0 {
+                format!("{}", val.round() as i32)
+            } else {
+                format!("{val:.decimals$}")
+            };
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(edit_id, true);
+                d.insert_temp(buf_id, init_txt);
+                d.insert_temp(open_id, true);
+            });
+            return false;
+        }
+        if hovered {
+            let scroll_y = ui.ctx().input(|i| i.raw_scroll_delta.y);
+            if scroll_y.abs() > 0.1 {
+                let dir = if scroll_y > 0.0 { 1.0 } else { -1.0 };
+                let next = (*val + dir * step).clamp(min, max);
+                if (next - *val).abs() > 1e-4 {
+                    *val = next;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    let mut buf = ui.ctx().data(|d| {
+        d.get_temp::<String>(buf_id).unwrap_or_else(|| {
+            if decimals == 0 {
+                format!("{}", val.round() as i32)
+            } else {
+                format!("{val:.decimals$}")
+            }
+        })
+    });
+    let just_opened = ui.ctx().data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    // Option B editing state: subtle gray wash + solid titanium underline + monochrome gray selection
+    ui.painter().rect_filled(
+        chip_r,
+        CornerRadius {
+            nw: 4,
+            ne: 4,
+            sw: 0,
+            se: 0,
+        },
+        Color32::from_white_alpha(20),
+    );
+    ui.painter().line_segment(
+        [
+            pos2(chip_r.left() + 2.0, chip_r.bottom() - 1.0),
+            pos2(chip_r.right() - 2.0, chip_r.bottom() - 1.0),
+        ],
+        Stroke::new(1.8_f32, INK_PURE),
+    );
+    let mut commit = false;
+    let mut cancel = false;
+    let inner_r = chip_r.shrink2(vec2(3.0, 1.0));
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_r), |ui| {
+        ui.visuals_mut().selection.bg_fill = Color32::from_rgb(76, 80, 94);
+        ui.visuals_mut().selection.stroke = Stroke::new(1.0_f32, INK_PURE);
+        let out = egui::TextEdit::singleline(&mut buf)
+            .id(te_id)
+            .font(font_semi(10.4))
+            .text_color(INK_PURE)
+            .frame(false)
+            .horizontal_align(Align::Center)
+            .desired_width(inner_r.width())
+            .show(ui);
+        if just_opened {
+            out.response.request_focus();
+            let mut state = out.state;
+            let end = egui::text::CCursor::new(buf.chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    end,
+                )));
+            state.store(ui.ctx(), te_id);
+            ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
+        } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            commit = true;
+        } else if out.response.lost_focus() {
+            commit = true;
+        }
+    });
+    if !just_opened && !commit && !cancel && ui.input(|i| i.pointer.any_pressed()) {
+        if let Some(ppos) = ui.input(|i| i.pointer.interact_pos()) {
+            if !chip_r.contains(ppos) {
+                commit = true;
+            }
+        }
+    }
+    if cancel {
+        ui.ctx().data_mut(|d| d.insert_temp(edit_id, false));
+        return false;
+    }
+    if commit {
+        ui.ctx().data_mut(|d| d.insert_temp(edit_id, false));
+        let clean = buf
+            .trim()
+            .trim_end_matches('%')
+            .trim_end_matches("px")
+            .trim_end_matches('s')
+            .trim();
+        if let Ok(parsed) = clean.parse::<f32>() {
+            let next = parsed.clamp(min, max);
+            if next.is_finite() {
+                *val = next;
+                return true;
+            }
+        }
+        return false;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(buf_id, buf));
+    false
 }
 
 fn rgb_to_hsv_f32(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -9705,13 +10913,17 @@ fn smart_color_button(
                                     ui.with_layout(Layout::top_down(Align::Center), |ui| {
                                         ui.label(txt_med(*lbl, 9.6, INK_DIM));
                                     });
-                                    let dv = ui.add_sized(
-                                        vec2(50.0, 26.0),
-                                        egui::DragValue::new(&mut rgb[ci])
-                                            .range(0..=255)
-                                            .speed(1.0),
-                                    );
-                                    if dv.changed() {
+                                    if editable_num_chip_u8(
+                                        ui,
+                                        ("rgb_picker_chip", ci),
+                                        &mut rgb[ci],
+                                        0,
+                                        255,
+                                        "",
+                                        50.0,
+                                        24.0,
+                                        true,
+                                    ) {
                                         let (nh, ns, nv) = rgb_to_hsv_f32(*rgb);
                                         h = nh;
                                         s = ns;
@@ -9873,6 +11085,17 @@ pub(crate) fn mono_slider_u8(ui: &mut Ui, val: &mut u8, min: u8, max: u8) -> Res
     resp
 }
 
+pub(crate) fn mono_slider_i16(ui: &mut Ui, val: &mut i16, min: i16, max: i16) -> Response {
+    let mut f = (*val).clamp(min, max) as f32;
+    let mut resp = mono_slider_raw(ui, &mut f, min as f32, max as f32);
+    let next = f.round().clamp(min as f32, max as f32) as i16;
+    if next != *val {
+        *val = next;
+        resp.mark_changed();
+    }
+    resp
+}
+
 fn mono_slider_dpi(ui: &mut Ui, val: &mut u16) -> Response {
     let mut f = (*val).clamp(50, 26_000) as f32;
     let mut resp = mono_slider_raw(ui, &mut f, 50.0, 26_000.0);
@@ -9887,12 +11110,16 @@ fn mono_slider_dpi(ui: &mut Ui, val: &mut u16) -> Response {
 pub(crate) fn mono_slider_raw(ui: &mut Ui, val: &mut f32, min: f32, max: f32) -> Response {
     let w = ui.available_width();
     let (rect, mut resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click_and_drag());
+    let enabled = ui.is_enabled();
     let pad = 7.0;
     let x0 = rect.left() + pad;
     let x1 = (rect.right() - pad).max(x0 + 1.0);
     let span = (max - min).max(1.0);
 
-    if ui.is_enabled() && (resp.clicked() || resp.dragged()) {
+    if enabled && (resp.hovered() || resp.dragged()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if enabled && (resp.clicked() || resp.dragged()) {
         if let Some(pointer) = resp.interact_pointer_pos() {
             let t = ((pointer.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
             let next = min + t * span;
@@ -9904,21 +11131,148 @@ pub(crate) fn mono_slider_raw(ui: &mut Ui, val: &mut f32, min: f32, max: f32) ->
     }
 
     let t = ((*val - min) / span).clamp(0.0, 1.0);
-    let kx = x0 + t * (x1 - x0);
-    let cy = rect.center().y;
-    let p = ui.painter();
+    let anim_id = resp.id.with("opt_a_anim");
+    let hov_id = resp.id.with("opt_a_hov");
+    let disp_t = if resp.dragged() {
+        let _ = ui.ctx().animate_value_with_time(anim_id, t, 0.0);
+        t
+    } else {
+        ui.ctx().animate_value_with_time(anim_id, t, 0.085)
+    };
+    let hov_t = ui
+        .ctx()
+        .animate_bool_responsive(hov_id, enabled && (resp.hovered() || resp.dragged()));
 
-    let track = Rect::from_min_max(pos2(x0, cy - 2.0), pos2(x1, cy + 2.0));
-    p.rect_filled(track, CornerRadius::same(2), BG_HOVER);
-
-    let active = Rect::from_min_max(pos2(x0, cy - 2.0), pos2(kx, cy + 2.0));
-    let fill = if ui.is_enabled() { INK_PURE } else { INK_DIM };
-    p.rect_filled(active, CornerRadius::same(2), fill);
-
-    let kr = if resp.hovered() || resp.dragged() { 7.0 } else { 5.8 };
-    p.circle_filled(pos2(kx, cy), kr, fill);
-    p.circle_stroke(pos2(kx, cy), kr, Stroke::new(1.2_f32, BG_VOID));
+    // Use real 0-anchor for bipolar ranges (Balance, Mic Preamp); plain left-to-right fill otherwise.
+    let zero_t = if min < 0.0 && max > 0.0 {
+        Some((-min / span).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    let is_compact = w < 120.0;
+    let track_half_h = if is_compact { 2.5 } else { 3.0 };
+    let thumb_base = if is_compact { 10.6 } else { 12.6 };
+    // Show subtle 50% detent tick on standard wide rails; true 0 tick on bipolar rails.
+    let visual_zero_t = zero_t.or(if !is_compact { Some(0.5) } else { None });
+    paint_detent_rail_mode(
+        ui.painter(),
+        x0,
+        x1,
+        rect.center().y,
+        track_half_h,
+        thumb_base,
+        disp_t,
+        visual_zero_t,
+        zero_t.is_some(),
+        enabled,
+        hov_t,
+        false,
+    );
     resp
+}
+
+/// Shared Option A machined detent-rail painter used across all FirmX sliders
+/// (Mouse DPI/LED/Performance, Rob3D Stage & Studio FX, Bipolar Pitch/Balance/Preamp,
+/// Topbar Volume, and App Mixer).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_detent_rail_mode(
+    p: &egui::Painter,
+    x0: f32,
+    x1: f32,
+    cy: f32,
+    track_half_h: f32,
+    thumb_base: f32,
+    disp_t: f32,
+    detent_t: Option<f32>,
+    bipolar_fill: bool,
+    enabled: bool,
+    hov_t: f32,
+    muted: bool,
+) {
+    let disp_t = disp_t.clamp(0.0, 1.0);
+    let track_r = track_half_h.round().clamp(2.0, 4.0) as u8;
+    let track = Rect::from_min_max(pos2(x0, cy - track_half_h), pos2(x1, cy + track_half_h));
+    p.rect_filled(track, CornerRadius::same(track_r), Color32::from_rgb(24, 25, 34));
+    p.rect_stroke(
+        track,
+        CornerRadius::same(track_r),
+        Stroke::new(0.9_f32, Color32::from_white_alpha(15)),
+        StrokeKind::Inside,
+    );
+
+    if let Some(zt) = detent_t {
+        let zx = x0 + zt.clamp(0.0, 1.0) * (x1 - x0);
+        p.line_segment(
+            [pos2(zx, track.top() - 2.5), pos2(zx, track.bottom() + 2.5)],
+            Stroke::new(1.0_f32, Color32::from_white_alpha(48)),
+        );
+    }
+
+    let thumb_x = x0 + disp_t * (x1 - x0);
+    let (fl, fr, reversed) = if bipolar_fill {
+        let zx = x0 + detent_t.unwrap_or(0.5).clamp(0.0, 1.0) * (x1 - x0);
+        if thumb_x < zx {
+            (thumb_x, zx, true)
+        } else {
+            (zx, thumb_x, false)
+        }
+    } else {
+        (x0, thumb_x, false)
+    };
+    if fr - fl > 0.8 {
+        let fill_r = Rect::from_min_max(pos2(fl, track.min.y), pos2(fr, track.max.y));
+        let (c_soft, c_tip) = if muted {
+            (ALERT_RED.gamma_multiply(0.36), ALERT_RED)
+        } else if enabled {
+            (Color32::from_rgba_unmultiplied(245, 245, 247, 108), INK_PURE)
+        } else {
+            (Color32::from_white_alpha(26), Color32::from_white_alpha(58))
+        };
+        let (cl, cr) = if reversed { (c_tip, c_soft) } else { (c_soft, c_tip) };
+        let mut mesh = egui::Mesh::default();
+        let v0 = mesh.vertices.len() as u32;
+        mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.left_top(), uv: egui::epaint::WHITE_UV, color: cl });
+        mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.right_top(), uv: egui::epaint::WHITE_UV, color: cr });
+        mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.right_bottom(), uv: egui::epaint::WHITE_UV, color: cr });
+        mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.left_bottom(), uv: egui::epaint::WHITE_UV, color: cl });
+        mesh.add_triangle(v0, v0 + 1, v0 + 2);
+        mesh.add_triangle(v0, v0 + 2, v0 + 3);
+        p.add(egui::Shape::mesh(mesh));
+    }
+
+    let hov = hov_t.clamp(0.0, 1.0);
+    // Smooth anti-aliased circular thumb (zero corner quantization at any window size or DPI)
+    let r_thumb = (thumb_base * 0.5) + hov * 1.0;
+    let tc = pos2(thumb_x, cy);
+    // Soft contact drop shadow
+    p.circle_filled(
+        tc + vec2(0.0, 1.25),
+        r_thumb + 0.85,
+        Color32::from_black_alpha(118),
+    );
+    // Subtle dark outer separation halo (outside edge, never bites into thumb face)
+    p.circle_filled(tc, r_thumb + 1.15, Color32::from_rgb(10, 11, 15));
+    // Gentle translucent hover/drag ring
+    if hov > 0.02 && enabled {
+        let halo_col = if muted { ALERT_RED } else { INK_PURE };
+        p.circle_stroke(
+            tc,
+            r_thumb + 2.5 + hov * 0.8,
+            Stroke::new(1.0_f32, halo_col.gamma_multiply(0.24 * hov)),
+        );
+    }
+    let thumb_fill = if muted && enabled {
+        ALERT_RED
+    } else if enabled {
+        INK_PURE
+    } else {
+        Color32::from_rgb(92, 94, 106)
+    };
+    p.circle_filled(tc, r_thumb, thumb_fill);
+    // Subtle recessed center pinpoint dot for a crisp machined-dial look
+    if enabled && r_thumb >= 5.2 {
+        p.circle_filled(tc, 1.55, Color32::from_rgb(20, 22, 28).gamma_multiply(0.22));
+    }
 }
 
 fn status_notice(ui: &mut Ui, text: &str, is_error: bool) {
@@ -10180,6 +11534,35 @@ fn draw_icon_surround(p: &egui::Painter, c: Pos2, col: Color32) {
                 .collect();
             p.add(egui::Shape::line(pts, Stroke::new(1.25_f32, col)));
         }
+    }
+}
+
+fn draw_icon_overlay(p: &egui::Painter, c: Pos2, col: Color32) {
+    let back = Rect::from_center_size(pos2(c.x + 1.8, c.y - 2.0), vec2(10.0, 6.2));
+    let front = Rect::from_center_size(pos2(c.x - 1.6, c.y + 1.8), vec2(10.4, 6.4));
+    p.rect_stroke(back, CornerRadius::same(2), Stroke::new(1.1_f32, col.gamma_multiply(0.5)), StrokeKind::Inside);
+    p.rect_filled(front, CornerRadius::same(2), BG_CARD);
+    p.rect_stroke(front, CornerRadius::same(2), Stroke::new(1.3_f32, col), StrokeKind::Inside);
+    p.line_segment([pos2(front.left() + 2.4, front.center().y), pos2(front.right() - 2.4, front.center().y)], Stroke::new(1.2_f32, col));
+}
+
+fn draw_icon_bell(p: &egui::Painter, c: Pos2, col: Color32, muted: bool) {
+    let dome: Vec<Pos2> = (0..=10)
+        .map(|i| {
+            let a = std::f32::consts::PI * (1.0 + i as f32 / 10.0);
+            pos2(c.x + a.cos() * 3.8, c.y - 0.8 + a.sin() * 3.6)
+        })
+        .collect();
+    p.add(egui::Shape::line(dome, Stroke::new(1.25_f32, col)));
+    p.line_segment([pos2(c.x - 3.8, c.y - 0.8), pos2(c.x - 4.7, c.y + 2.8)], Stroke::new(1.25_f32, col));
+    p.line_segment([pos2(c.x + 3.8, c.y - 0.8), pos2(c.x + 4.7, c.y + 2.8)], Stroke::new(1.25_f32, col));
+    p.line_segment([pos2(c.x - 5.2, c.y + 2.8), pos2(c.x + 5.2, c.y + 2.8)], Stroke::new(1.25_f32, col));
+    p.circle_filled(pos2(c.x, c.y + 4.4), 1.15, col);
+    if muted {
+        p.line_segment(
+            [pos2(c.x - 5.0, c.y - 4.8), pos2(c.x + 5.0, c.y + 4.8)],
+            Stroke::new(1.3_f32, col),
+        );
     }
 }
 
@@ -10447,9 +11830,11 @@ fn draw_hud_output_icon(
     spectrum: &[f32; 10],
     vol_pct: u8,
     inactive: bool,
-    muted: bool,
+    mute_t: f32,
 ) {
-    let active = !muted && !inactive && vol_pct > 0;
+    let m = mute_t.clamp(0.0, 1.0);
+    let live = 1.0 - m;
+    let active = live > 0.02 && !inactive && vol_pct > 0;
     let lvl = if active { peak.clamp(0.0, 1.0) } else { 0.0 };
     let vol_frac = vol_pct.min(100) as f32 / 100.0;
     // Strong perceptual loudness curve: 50% hits ~81% visual excursion, 100% hits full punch
@@ -10459,9 +11844,9 @@ fn draw_hud_output_icon(
     let (bass_raw, mid_raw, treble_raw) = if has_spec {
         // Exact EQ centers: [0..2]=32-127 Hz, [3..6]=254-2016 Hz, [7..9]=4-16 kHz
         let b = (spectrum[0] * 0.42 + spectrum[1] * 0.40 + spectrum[2] * 0.18).clamp(0.0, 1.0);
-        let m = ((spectrum[3] + spectrum[4] + spectrum[5] + spectrum[6]) * 0.25).clamp(0.0, 1.0);
+        let m_band = ((spectrum[3] + spectrum[4] + spectrum[5] + spectrum[6]) * 0.25).clamp(0.0, 1.0);
         let tr = (spectrum[7] * 0.42 + spectrum[8] * 0.36 + spectrum[9] * 0.22).clamp(0.0, 1.0);
-        (b, m, tr)
+        (b, m_band, tr)
     } else if lvl > 0.008 {
         let e = (lvl * 1.45).clamp(0.0, 1.0).powf(0.62);
         (e, e * 0.82, e * 0.64)
@@ -10474,21 +11859,20 @@ fn draw_hud_output_icon(
         let boosted = (raw * boost).clamp(0.0, 1.0);
         (boosted.powf(gamma) * vol_gain).clamp(0.0, 1.0)
     };
-    let bass = shape_band(bass_raw, 1.38, 0.80);
-    let mid = shape_band(mid_raw, 1.42, 0.82);
-    let treble = shape_band(treble_raw, 1.62, 0.78);
+    let bass = shape_band(bass_raw, 1.38, 0.80) * live;
+    let mid = shape_band(mid_raw, 1.42, 0.82) * live;
+    let treble = shape_band(treble_raw, 1.62, 0.78) * live;
     let energy = (bass * 0.50 + mid * 0.30 + treble * 0.20).clamp(0.0, 1.0);
 
     let spk_x = c.x - 4.0;
-    let spk_col = if muted {
-        ALERT_RED
-    } else if inactive || vol_pct == 0 {
+    let live_col = if inactive || vol_pct == 0 {
         INK_DIM
     } else if energy > 0.04 {
         INK_PURE
     } else {
         INK_HIGH
     };
+    let spk_col = lerp_color(live_col, ALERT_RED, m);
 
     // Speaker diaphragm punches outward distinctly with every kick & bassline (no circle backdrop)
     let cone_kick = bass * 2.35;
@@ -10501,81 +11885,194 @@ fn draw_hud_output_icon(
         pos2(spk_x - 2.4, c.y + 2.3),
         pos2(spk_x - 5.2, c.y + 2.3),
     ];
-    p.add(egui::Shape::closed_line(cone.to_vec(), Stroke::new(1.3_f32 + bass * 0.55, spk_col)));
+    p.add(egui::Shape::closed_line(
+        cone.to_vec(),
+        Stroke::new(1.3_f32 + bass * 0.55, spk_col),
+    ));
 
-    if muted {
-        let xc = pos2(spk_x + 6.4, c.y);
-        p.line_segment([pos2(xc.x - 2.6, xc.y - 2.6), pos2(xc.x + 2.6, xc.y + 2.6)], Stroke::new(1.45_f32, ALERT_RED));
-        p.line_segment([pos2(xc.x + 2.6, xc.y - 2.6), pos2(xc.x - 2.6, xc.y + 2.6)], Stroke::new(1.45_f32, ALERT_RED));
-        return;
+    // 3 volume-tier arcs smoothly retract into speaker edge as mute_t -> 1.0
+    if live > 0.02 {
+        let vol_arcs = match vol_pct {
+            0 => 0usize,
+            1..=33 => 1,
+            34..=66 => 2,
+            _ => 3,
+        };
+        let origin = pos2(spk_x + 1.6, c.y);
+        let radii = [3.6_f32, 6.4, 9.2];
+        let band_vals = [bass, mid, treble];
+        let kick_scales = [1.85_f32, 1.65, 1.45];
+        for i in 0..3 {
+            let wf = ease_out_cubic(((live - i as f32 * 0.1) / (1.0 - i as f32 * 0.1)).clamp(0.0, 1.0));
+            if wf <= 0.01 {
+                continue;
+            }
+            let in_vol = !inactive && i < vol_arcs;
+            let bv = if in_vol { band_vals[i] } else { 0.0 };
+            let r = radii[i] + bv * kick_scales[i];
+            let col = if inactive || !in_vol {
+                INK_DIM.gamma_multiply(0.16 * wf)
+            } else if bv > 0.03 {
+                let base = if lvl > 0.88 && i == 2 && bv > 0.65 {
+                    ALERT_RED
+                } else {
+                    INK_PURE
+                };
+                base.gamma_multiply(((0.26 + 0.74 * bv) * wf).clamp(0.0, 1.0))
+            } else {
+                INK_HIGH.gamma_multiply(0.38 * wf)
+            };
+            let span = (0.68_f32 + i as f32 * 0.05 + bv * 0.18) * wf;
+            let pts: Vec<Pos2> = (0..=10)
+                .map(|s| {
+                    let a = -span + 2.0 * span * (s as f32 / 10.0);
+                    pos2(origin.x + a.cos() * r, origin.y + a.sin() * r)
+                })
+                .collect();
+            let stroke_w = if in_vol { 1.1 + bv * 1.15 } else { 0.95 };
+            p.add(egui::Shape::line(pts, Stroke::new(stroke_w, col)));
+        }
     }
 
-    // 3 volume-tier arcs mapped directly to Bass (inner), Mids (middle), and Treble (outer)
-    let vol_arcs = match vol_pct {
-        0 => 0usize,
-        1..=33 => 1,
-        34..=66 => 2,
-        _ => 3,
-    };
-    let origin = pos2(spk_x + 1.6, c.y);
-    let radii = [3.6_f32, 6.4, 9.2];
-    let band_vals = [bass, mid, treble];
-    let kick_scales = [1.85_f32, 1.65, 1.45];
-    for i in 0..3 {
-        let in_vol = !inactive && i < vol_arcs;
-        let bv = if in_vol { band_vals[i] } else { 0.0 };
-        let r = radii[i] + bv * kick_scales[i];
-        let col = if inactive || !in_vol {
-            INK_DIM.gamma_multiply(0.16)
-        } else if bv > 0.03 {
-            let base = if lvl > 0.88 && i == 2 && bv > 0.65 {
-                ALERT_RED
-            } else {
-                INK_PURE
-            };
-            base.gamma_multiply((0.26 + 0.74 * bv).clamp(0.0, 1.0))
-        } else {
-            INK_HIGH.gamma_multiply(0.38)
-        };
-        let span = 0.68_f32 + i as f32 * 0.05 + bv * 0.18;
-        let pts: Vec<Pos2> = (0..=10)
-            .map(|s| {
-                let a = -span + 2.0 * span * (s as f32 / 10.0);
-                pos2(origin.x + a.cos() * r, origin.y + a.sin() * r)
-            })
-            .collect();
-        let stroke_w = if in_vol {
-            1.1 + bv * 1.15
-        } else {
-            0.95
-        };
-        p.add(egui::Shape::line(pts, Stroke::new(stroke_w, col)));
+    // Option C Clean X: rotates & scales smoothly into freed wave space as mute_t -> 1.0
+    if m > 0.22 {
+        let xp = ease_out_cubic(((m - 0.22) / 0.78).clamp(0.0, 1.0));
+        let xc = pos2(spk_x + 6.4, c.y);
+        let half = 2.7_f32 * (0.25 + 0.75 * xp);
+        let ang = -0.45_f32 * (1.0 - xp);
+        let (sa, ca) = ang.sin_cos();
+        let rot = |dx: f32, dy: f32| pos2(xc.x + dx * ca - dy * sa, xc.y + dx * sa + dy * ca);
+        let xcol = ALERT_RED.gamma_multiply(xp);
+        p.line_segment([rot(-half, -half), rot(half, half)], Stroke::new(1.5_f32, xcol));
+        p.line_segment([rot(half, -half), rot(-half, half)], Stroke::new(1.5_f32, xcol));
     }
 }
 
+/// Option C · Broadcast Wave Arcs + Cutout Diagonal Slash transition (zero circle backdrop).
+/// Larger left-shifted condenser capsule + 3 live level-driven right wave arcs.
+/// When Sidetone is ON, adds a separate inward-pulsing left loopback wave + luminous capsule core.
+#[allow(clippy::too_many_arguments)]
 fn draw_hud_mic_icon(
     p: &egui::Painter,
     c: Pos2,
     peak: f32,
-    muted: bool,
+    mute_t: f32,
     enc_on: bool,
     sidetone_on: bool,
+    t: f32,
+    cutout_bg: Color32,
 ) {
-    let lvl = if muted { 0.0 } else { peak.clamp(0.0, 1.0) };
-    // Circle backdrop only appears when live sidetone monitoring is actively running
-    if sidetone_on && !muted {
-        p.circle_filled(c, 9.8, INK_PURE.gamma_multiply(0.11 + lvl * 0.08));
-    }
-    let ic_col = if muted {
-        ALERT_RED
-    } else if lvl > 0.02 || enc_on || sidetone_on {
+    let m = mute_t.clamp(0.0, 1.0);
+    let live = 1.0 - m;
+    let lvl = if live > 0.02 { peak.clamp(0.0, 1.0) } else { 0.0 };
+    let v = lvl.powf(0.72) * live;
+    let side = sidetone_on && live > 0.02;
+    let live_col = if v > 0.03 || side || enc_on {
         INK_PURE
     } else {
         INK_HIGH
     };
-    draw_icon_mic(p, c, ic_col);
-    if muted {
-        p.line_segment([pos2(c.x - 6.0, c.y + 5.5), pos2(c.x + 6.0, c.y - 5.5)], Stroke::new(1.5_f32, ALERT_RED));
+    let col = lerp_color(live_col, ALERT_RED, m);
+
+    let mx = c.x - 3.6;
+    let cy = c.y;
+    let bw = 5.8_f32;
+    let bh = 9.0_f32;
+    let body = Rect::from_center_size(pos2(mx, cy - 1.7), vec2(bw, bh));
+    let fill_a = if side {
+        (0.22 + v * 0.28) * live
+    } else {
+        v * 0.16 * live
+    };
+    if fill_a > 0.01 {
+        p.rect_filled(body, CornerRadius::same(3), live_col.gamma_multiply(fill_a));
+    }
+    p.rect_stroke(body, CornerRadius::same(3), Stroke::new(1.3_f32, col), StrokeKind::Inside);
+
+    // Subtle grille slits inside condenser capsule
+    let slit_col = col.gamma_multiply(0.34);
+    for dy in [-1.6_f32, 0.3, 2.2] {
+        p.line_segment(
+            [pos2(mx - 1.5, cy - 1.7 + dy), pos2(mx + 1.5, cy - 1.7 + dy)],
+            Stroke::new(0.8_f32, slit_col),
+        );
+    }
+
+    // Cradle U-arc, stem, and flat pedestal foot
+    let cradle: Vec<Pos2> = (0..=12)
+        .map(|i| {
+            let a = std::f32::consts::PI * (0.08 + 0.84 * (i as f32 / 12.0));
+            pos2(mx + a.cos() * 5.0, cy - 0.5 + a.sin() * 4.8)
+        })
+        .collect();
+    p.add(egui::Shape::line(cradle, Stroke::new(1.2_f32, col)));
+    p.line_segment([pos2(mx, cy + 4.3), pos2(mx, cy + 6.6)], Stroke::new(1.25_f32, col));
+    p.line_segment([pos2(mx - 2.8, cy + 6.6), pos2(mx + 2.8, cy + 6.6)], Stroke::new(1.25_f32, col));
+
+    // Right-side 3 reactive broadcast wave arcs smoothly retract into capsule when muted
+    if live > 0.02 {
+        let origin = pos2(mx + 2.2, cy - 1.1);
+        let radii = [4.6_f32, 7.5, 10.4];
+        let bands = [
+            (v * 1.15).clamp(0.0, 1.0),
+            (v.powf(0.92) * (0.86 + 0.14 * (t * 7.2).sin())).clamp(0.0, 1.0),
+            (v.powf(1.05) * (0.74 + 0.26 * (t * 9.6 + 1.0).sin())).clamp(0.0, 1.0),
+        ];
+        for i in 0..3 {
+            let wf = ease_out_cubic(((live - i as f32 * 0.1) / (1.0 - i as f32 * 0.1)).clamp(0.0, 1.0));
+            if wf <= 0.01 {
+                continue;
+            }
+            let bv = bands[i];
+            let r = radii[i] + bv * 1.65;
+            let span = (0.62_f32 + i as f32 * 0.05 + bv * 0.16) * wf;
+            let base = if bv > 0.88 && i == 2 { ALERT_RED } else { INK_PURE };
+            let alpha = (if bv > 0.03 { 0.26 + 0.74 * bv } else { 0.24 }) * wf;
+            let pts: Vec<Pos2> = (0..=10)
+                .map(|s| {
+                    let a = -span + 2.0 * span * (s as f32 / 10.0);
+                    pos2(origin.x + a.cos() * r, origin.y + a.sin() * r)
+                })
+                .collect();
+            p.add(egui::Shape::line(
+                pts,
+                Stroke::new(1.05 + bv * 1.05, base.gamma_multiply(alpha)),
+            ));
+        }
+
+        // Separate Sidetone animation: inward-travelling left loopback waves (no circle backdrop)
+        if side {
+            let lb_origin = pos2(mx - 1.9, cy - 1.1);
+            for k in 0..2 {
+                let ph = (t * 1.35 + k as f32 * 0.5).fract();
+                let r = 8.4 - ph * 3.1;
+                let alpha = (ph * std::f32::consts::PI).sin() * (0.45 + 0.5 * v.max(0.25)) * live;
+                let span = 0.62_f32 * live;
+                let pts: Vec<Pos2> = (0..=8)
+                    .map(|s| {
+                        let a = std::f32::consts::PI - span + 2.0 * span * (s as f32 / 8.0);
+                        pos2(lb_origin.x + a.cos() * r, lb_origin.y + a.sin() * r)
+                    })
+                    .collect();
+                p.add(egui::Shape::line(
+                    pts,
+                    Stroke::new(1.15 + v * 0.45, INK_PURE.gamma_multiply(alpha.clamp(0.0, 1.0))),
+                ));
+            }
+        }
+    }
+
+    // Option C · Cutout diagonal slash wiping top-left -> bottom-right across capsule
+    if m > 0.01 {
+        let sp = if m < 0.5 { 2.0 * m * m } else { 1.0 - (-2.0 * m + 2.0).powi(2) * 0.5 };
+        let p0 = pos2(mx - 6.8, cy - 7.0);
+        let p1 = pos2(mx + 6.8, cy + 6.6);
+        let pe = pos2(p0.x + (p1.x - p0.x) * sp, p0.y + (p1.y - p0.y) * sp);
+        p.line_segment([p0, pe], Stroke::new(3.5_f32, cutout_bg));
+        p.line_segment(
+            [p0, pe],
+            Stroke::new(1.55_f32, ALERT_RED.gamma_multiply((sp * 1.4).min(1.0))),
+        );
     }
 }
 
@@ -11298,7 +12795,7 @@ mod tests {
                 display_glow_rgb: [255.0, 255.0, 255.0],
                 display_glow_alpha: 1.0,
                 last_frame_at: Instant::now(),
-                active_button_pin: 3,
+                active_button_pin: 0,
                 hdr_seq: [0; 7],
                 hdr_seq_at: Instant::now(),
                 row_heights: HashMap::new(),
@@ -11350,6 +12847,11 @@ mod tests {
                 hotkeys_open: false,
                 hotkeys_opened_at: None,
                 hotkey_capture_key: None,
+                overlay_open: false,
+                overlay_opened_at: None,
+                overlay_test_idx: 0,
+                overlay_pin_preview: true,
+                overlay_last_pinned: None,
                 win_pointer: WinPointerSettings::default(),
                 win_pointer_client: None,
                 pending_tray_nav: Arc::new(Mutex::new(None)),

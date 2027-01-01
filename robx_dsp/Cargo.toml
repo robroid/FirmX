@@ -1,6 +1,6 @@
 [package]
 name = "robx_dsp"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 authors = ["robroid"]
 description = "RobX Audio Engine (Rob3D Spatial + FX + Mic ENC & Voice Changer) native 64-bit VST2 DSP library"

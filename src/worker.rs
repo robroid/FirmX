@@ -885,7 +885,7 @@ impl WorkerState {
         }
         self.check_low_battery_alert();
         self.sync_battery_dongle_led(true);
-        self.sync_dpi_dongle_led(true);
+        self.sync_dpi_dongle_led(true, false);
         self.emit_snapshot();
     }
 
@@ -1094,8 +1094,9 @@ impl WorkerState {
         }
     }
 
-    fn sync_dpi_dongle_led(&mut self, quiet: bool) {
+    fn sync_dpi_dongle_led(&mut self, quiet: bool, ignore_off: bool) {
         if !self.snap.dongle_follow_dpi
+            || (!ignore_off && !self.snap.dongle_led_on)
             || self.snap.dongle_battery_mode
             || !self.snap.has_4k_dongle_present
             || self.snap.charging
@@ -1195,7 +1196,7 @@ impl WorkerState {
             }
         }
         if dpi_changed {
-            self.sync_dpi_dongle_led(true);
+            self.sync_dpi_dongle_led(true, false);
         }
         if let Some(hz) = hz_changed_to {
             // Never let a stale Wired/boot polling rate overwrite the saved 4K wireless profile
@@ -1487,9 +1488,11 @@ impl WorkerState {
         // 1. Native Windows desktop notification + synthesized glass chime
         crate::tray::play_low_battery_chime();
         if is_test {
-            self.tray.notify(
+            self.tray.notify_with_icon(
                 "Ajazz AJ139 Pro: Low Battery Alert Test",
                 "Blinking red on your mouse and 4K receiver for 4 seconds. Your lights will restore automatically.",
+                true,
+                crate::tray::NotifIcon::LowBattery,
             );
         } else {
             let pct = self.snap.battery_pct.unwrap_or(self.snap.low_battery_threshold);
@@ -1499,11 +1502,13 @@ impl WorkerState {
                 .filter(|&v| v > 0)
                 .map(|v| format!(" ({:.3} V)", v as f32 / 1000.0))
                 .unwrap_or_default();
-            self.tray.notify(
+            self.tray.notify_with_icon(
                 &format!("Mouse Battery Low ({pct}%)"),
                 &format!(
                     "Ajazz AJ139 Pro is at {pct}%{volts}. Plug in to charge and keep battery health strong."
                 ),
+                true,
+                crate::tray::NotifIcon::LowBattery,
             );
         }
 
@@ -1720,13 +1725,18 @@ impl WorkerState {
                     return;
                 }
                 self.set_battery_mode_flag(false);
-                self.set_follow_dpi_flag(false);
-                let target = if self.last_nonzero_rgb == [0, 0, 0] {
-                    FACTORY_WHITE_RGB
+                if self.snap.dongle_follow_dpi {
+                    // Restore remembered Match DPI Color automatically when returning to Solid Mode.
+                    self.sync_dpi_dongle_led(false, true);
+                    self.emit_snapshot();
                 } else {
-                    self.last_nonzero_rgb
-                };
-                self.apply_dongle_color(target, false, true);
+                    let target = if self.last_nonzero_rgb == [0, 0, 0] {
+                        FACTORY_WHITE_RGB
+                    } else {
+                        self.last_nonzero_rgb
+                    };
+                    self.apply_dongle_color(target, false, true);
+                }
             }
 
             UiCommand::EnableDongleBatteryMode => {
@@ -1754,11 +1764,9 @@ impl WorkerState {
                 self.snap.effect_running = false;
                 self.snap.effect_paused_by_input = false;
                 self.snap.dongle_battery_mode = true;
-                self.snap.dongle_follow_dpi = false;
                 self.snap.dongle_battery_colors = colors;
                 self.snap.dongle_battery_brightness_pct = brightness_pct.clamp(5, 100);
                 self.settings.dongle_battery_mode = true;
-                self.settings.dongle_follow_dpi = false;
                 self.settings.dongle_battery_colors = colors;
                 self.settings.dongle_battery_brightness_pct = self.snap.dongle_battery_brightness_pct;
                 save_app_settings(&self.settings);
@@ -1788,7 +1796,7 @@ impl WorkerState {
                 }
                 save_app_settings(&self.settings);
                 if enabled {
-                    self.sync_dpi_dongle_led(false);
+                    self.sync_dpi_dongle_led(false, true);
                 }
                 self.emit_snapshot();
             }
@@ -1819,7 +1827,7 @@ impl WorkerState {
                     self.sync_battery_dongle_led(true);
                     self.toast("Receiver light reverted.", false);
                 } else if follow_dpi && on {
-                    self.sync_dpi_dongle_led(true);
+                    self.sync_dpi_dongle_led(true, true);
                     self.toast("Receiver light reverted.", false);
                 } else if on {
                     let target = if rgb == [0, 0, 0] { FACTORY_WHITE_RGB } else { rgb };
@@ -1856,7 +1864,7 @@ impl WorkerState {
                         self.sync_battery_dongle_led(false);
                         self.emit_snapshot();
                     } else if self.snap.dongle_follow_dpi {
-                        self.sync_dpi_dongle_led(false);
+                        self.sync_dpi_dongle_led(false, true);
                         self.emit_snapshot();
                     } else {
                         let rgb = self.last_nonzero_rgb;
@@ -1865,7 +1873,6 @@ impl WorkerState {
                     }
                 } else {
                     self.set_battery_mode_flag(false);
-                    self.set_follow_dpi_flag(false);
                     let payload = [0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0];
                     match self.xfer_dongle(build_frame(OP_SET_DONGLE_LED, 0, &payload, None), 1, true) {
                         Ok(_) => {
@@ -1891,7 +1898,6 @@ impl WorkerState {
                     return;
                 }
                 self.set_battery_mode_flag(false);
-                self.set_follow_dpi_flag(false);
                 let restarting_kind = self.active_effect.map(|e| e.kind) != Some(eff.kind);
                 self.active_effect = Some(eff);
                 self.snap.effect_running = true;
@@ -1997,7 +2003,7 @@ impl WorkerState {
                         if let Some(cfg) = self.snap.config.as_mut() {
                             cfg.dpi_active = idx;
                         }
-                        self.sync_dpi_dongle_led(true);
+                        self.sync_dpi_dongle_led(true, false);
                         self.emit_snapshot();
                         self.toast(format!("Switched to DPI Level {}.", idx + 1), false);
                     }
@@ -2068,7 +2074,7 @@ impl WorkerState {
                             cfg.dpi_active = active;
                             cfg.dpi_stages = stages;
                         }
-                        self.sync_dpi_dongle_led(true);
+                        self.sync_dpi_dongle_led(true, false);
                         self.emit_snapshot();
                         if !quiet {
                             self.toast("DPI levels saved.", false);
@@ -2283,8 +2289,12 @@ impl WorkerState {
                     .is_err()
                 {
                     if from_tray {
-                        self.tray
-                            .notify_info("FirmX Updates", "Already checking for updates...");
+                        self.tray.notify_with_icon(
+                            "FirmX Updates",
+                            "Already checking for updates...",
+                            false,
+                            crate::tray::NotifIcon::Update,
+                        );
                     }
                     return;
                 }
@@ -2965,11 +2975,7 @@ fn spawn_update_check(
 
             let _ = t_evt_tx.send(WorkerEvent::UpdateStatus(state));
             if from_tray {
-                if is_err {
-                    tray.notify(title, msg.clone());
-                } else {
-                    tray.notify_info(title, msg.clone());
-                }
+                tray.notify_with_icon(title, msg.clone(), is_err, crate::tray::NotifIcon::Update);
             }
             let _ = t_evt_tx.send(WorkerEvent::Toast {
                 text: msg,

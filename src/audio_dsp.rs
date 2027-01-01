@@ -550,6 +550,145 @@ pub struct HeadsetSettings {
     pub global_hotkeys_enabled: bool,
     #[serde(default = "default_hotkey_bindings")]
     pub hotkeys: std::collections::BTreeMap<String, HotkeyBinding>,
+    #[serde(default)]
+    pub overlay: OverlaySettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OverlayStyle {
+    #[default]
+    #[serde(alias = "TopPill")]
+    CapsulePill,    // Dynamic compact rounded pill
+    #[serde(alias = "BottomBar")]
+    SegmentBar,     // Slim bar w/ 10-segment meter
+    #[serde(alias = "TopRightCard")]
+    TelemetryCard,  // Compact card w/ accent rail
+    #[serde(alias = "LeftEdge")]
+    CompactStrip,   // Vertical rocker strip; widens for text
+}
+
+impl OverlayStyle {
+    pub const ALL: [OverlayStyle; 4] = [
+        OverlayStyle::CapsulePill,
+        OverlayStyle::SegmentBar,
+        OverlayStyle::TelemetryCard,
+        OverlayStyle::CompactStrip,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            OverlayStyle::CapsulePill => "Capsule Pill",
+            OverlayStyle::SegmentBar => "Segment Bar",
+            OverlayStyle::TelemetryCard => "Telemetry Card",
+            OverlayStyle::CompactStrip => "Compact Strip",
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            OverlayStyle::CapsulePill => "Rounded pill w/ thin bar",
+            OverlayStyle::SegmentBar => "Slim bar w/ 10-step meter",
+            OverlayStyle::TelemetryCard => "Hardware card w/ rail",
+            OverlayStyle::CompactStrip => "Vertical strip / wide text",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OverlayPosition {
+    TopLeft,
+    #[default]
+    TopCenter,
+    TopRight,
+    MidLeft,
+    MidRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl OverlayPosition {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            OverlayPosition::TopLeft => "TL",
+            OverlayPosition::TopCenter => "Top",
+            OverlayPosition::TopRight => "TR",
+            OverlayPosition::MidLeft => "Left",
+            OverlayPosition::MidRight => "Right",
+            OverlayPosition::BottomLeft => "BL",
+            OverlayPosition::BottomCenter => "Bot",
+            OverlayPosition::BottomRight => "BR",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OverlayPosition::TopLeft => "Top Left",
+            OverlayPosition::TopCenter => "Top Center",
+            OverlayPosition::TopRight => "Top Right",
+            OverlayPosition::MidLeft => "Middle Left",
+            OverlayPosition::MidRight => "Middle Right",
+            OverlayPosition::BottomLeft => "Bottom Left",
+            OverlayPosition::BottomCenter => "Bottom Center",
+            OverlayPosition::BottomRight => "Bottom Right",
+        }
+    }
+}
+
+fn default_overlay_opacity() -> u8 {
+    88
+}
+
+fn default_overlay_duration_ds() -> u8 {
+    22
+}
+
+fn default_overlay_scale_pct() -> u8 {
+    100
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlaySettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub style: OverlayStyle,
+    #[serde(default)]
+    pub position: OverlayPosition,
+    #[serde(default = "default_overlay_opacity")]
+    pub opacity_pct: u8,
+    #[serde(default = "default_overlay_duration_ds")]
+    pub duration_ds: u8,
+    #[serde(default = "default_overlay_scale_pct")]
+    pub scale_pct: u8,
+    #[serde(default)]
+    pub offset_x: i16,
+    #[serde(default)]
+    pub offset_y: i16,
+    #[serde(default = "default_true")]
+    pub show_volume: bool,
+    #[serde(default = "default_true")]
+    pub show_toggles: bool,
+    #[serde(default = "default_true")]
+    pub show_mouse: bool,
+}
+
+impl Default for OverlaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: OverlayStyle::CapsulePill,
+            position: OverlayPosition::TopCenter,
+            opacity_pct: default_overlay_opacity(),
+            duration_ds: default_overlay_duration_ds(),
+            scale_pct: default_overlay_scale_pct(),
+            offset_x: 0,
+            offset_y: 0,
+            show_volume: true,
+            show_toggles: true,
+            show_mouse: true,
+        }
+    }
 }
 
 /// Customizable Windows global hotkey binding (persisted inside `HeadsetSettings`).
@@ -561,6 +700,8 @@ pub struct HotkeyBinding {
     #[serde(default)]
     pub win: bool,
     pub vk: u32,
+    #[serde(default = "default_true")]
+    pub notify: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -572,76 +713,83 @@ pub struct HotkeySpec {
     pub default: HotkeyBinding,
 }
 
-pub const HOTKEY_SPECS: [HotkeySpec; 10] = [
+pub const HOTKEY_SPECS: [HotkeySpec; 11] = [
     HotkeySpec {
-        id: 2,
-        key: "cycle_surround",
+        id: 5,
+        key: "toggle_master",
         group: "ROBX AUDIO",
-        label: "Cycle Rob3D Mode (2.0 / 7.1)",
-        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: b'S' as u32 },
+        label: "Toggle RobX Enabled / Disabled",
+        default: HotkeyBinding { ctrl: true, alt: true, shift: true, win: false, vk: b'R' as u32, notify: true },
     },
     HotkeySpec {
         id: 3,
         key: "toggle_eq",
         group: "ROBX AUDIO",
         label: "Toggle Equalizer On / Off",
-        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: b'E' as u32 },
+        default: HotkeyBinding { ctrl: true, alt: true, shift: true, win: false, vk: b'E' as u32, notify: true },
+    },
+    HotkeySpec {
+        id: 2,
+        key: "cycle_surround",
+        group: "ROBX AUDIO",
+        label: "Cycle Rob3D Mode (2.0 / 7.1)",
+        default: HotkeyBinding { ctrl: true, alt: true, shift: true, win: false, vk: b'S' as u32, notify: true },
+    },
+    HotkeySpec {
+        id: 11,
+        key: "cycle_output",
+        group: "ROBX AUDIO",
+        label: "Change Output Device",
+        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: b'Q' as u32, notify: true },
     },
     HotkeySpec {
         id: 4,
         key: "output_mute",
         group: "ROBX AUDIO",
         label: "Toggle Output Mute",
-        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: b'O' as u32 },
+        default: HotkeyBinding { ctrl: true, alt: false, shift: false, win: false, vk: 0x21, notify: true }, // Ctrl+PgUp
     },
     HotkeySpec {
         id: 1,
         key: "mic_mute",
         group: "ROBX AUDIO",
         label: "Toggle Mic Mute",
-        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: b'V' as u32 },
-    },
-    HotkeySpec {
-        id: 5,
-        key: "toggle_master",
-        group: "ROBX AUDIO",
-        label: "Toggle RobX Enabled / Disabled",
-        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: b'R' as u32 },
+        default: HotkeyBinding { ctrl: true, alt: false, shift: false, win: false, vk: 0x22, notify: true }, // Ctrl+PgDn
     },
     HotkeySpec {
         id: 6,
         key: "mouse_led",
         group: "AJ139 PRO 4K MOUSE",
         label: "Toggle 4K Receiver Light",
-        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: b'L' as u32 },
+        default: HotkeyBinding { ctrl: true, alt: true, shift: true, win: false, vk: b'L' as u32, notify: true },
     },
     HotkeySpec {
         id: 7,
         key: "mouse_refresh",
         group: "AJ139 PRO 4K MOUSE",
         label: "Refresh Mouse Telemetry",
-        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: b'D' as u32 },
+        default: HotkeyBinding { ctrl: true, alt: true, shift: true, win: false, vk: b'D' as u32, notify: true },
     },
     HotkeySpec {
         id: 8,
         key: "vol_up",
         group: "HEADPHONES & SYSTEM",
         label: "Output Volume +5%",
-        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: 0x26 },
+        default: HotkeyBinding { ctrl: true, alt: true, shift: true, win: false, vk: 0x26, notify: false },
     },
     HotkeySpec {
         id: 9,
         key: "vol_down",
         group: "HEADPHONES & SYSTEM",
         label: "Output Volume -5%",
-        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: 0x28 },
+        default: HotkeyBinding { ctrl: true, alt: true, shift: true, win: false, vk: 0x28, notify: false },
     },
     HotkeySpec {
         id: 10,
         key: "show_app",
         group: "HEADPHONES & SYSTEM",
         label: "Show / Focus FirmX Window",
-        default: HotkeyBinding { ctrl: true, alt: true, shift: false, win: false, vk: b'F' as u32 },
+        default: HotkeyBinding { ctrl: true, alt: true, shift: true, win: false, vk: b'F' as u32, notify: false },
     },
 ];
 
@@ -730,6 +878,36 @@ impl HotkeyBinding {
         }
         false
     }
+
+    /// Returns a short warning when a combo is legal for Win32 but commonly collides with
+    /// popular apps, drivers, or international AltGr layouts.
+    pub fn common_app_warning(self) -> Option<&'static str> {
+        let (c, a, s, w, vk) = (self.ctrl, self.alt, self.shift, self.win, self.vk);
+        if c && a && !s && !w {
+            if matches!(vk, 0x25..=0x28) {
+                return Some("Intel Graphics drivers often use Ctrl+Alt+Arrow to rotate the screen.");
+            }
+            if vk == b'V' as u32 {
+                return Some("Word, Excel, and Google Docs use Ctrl+Alt+V for Paste Special.");
+            }
+            if vk == 0x73 {
+                return Some("Sits next to Alt+F4; releasing Ctrl early can close the active window.");
+            }
+            if matches!(vk, 0x45 | 0x4F | 0x4C | 0x52 | 0x53) {
+                return Some("Ctrl+Alt acts as AltGr on international keyboards and may clash with overlays.");
+            }
+        }
+        if c && s && !a && !w && matches!(vk, 0x4D | 0x44) {
+            return Some("Commonly bound by Discord and Teams for mute / deafen.");
+        }
+        if a && !c && !s && !w && matches!(vk, 0x5A | 0x52 | 0x70 | 0x71 | 0x72 | 0x78 | 0x79) {
+            return Some("Commonly bound by NVIDIA or AMD overlays.");
+        }
+        if a && s && !c && !w {
+            return Some("Alt+Shift may trigger Windows keyboard layout switching.");
+        }
+        None
+    }
 }
 
 pub fn vk_display_name(vk: u32) -> String {
@@ -784,7 +962,7 @@ impl Default for HeadsetSettings {
             eq_gains_db: [0.0; 10],
             custom_profiles: default_custom_profiles(),
             active_profile_name: None,
-            auto_preamp: true,
+            auto_preamp: false,
             manual_preamp_db: 0.0,
             surround_mode: SurroundMode::Off,
             surround_intensity_pct: default_intensity_pct(),
@@ -819,6 +997,7 @@ impl Default for HeadsetSettings {
             auto_switch_new_output: true,
             global_hotkeys_enabled: true,
             hotkeys: default_hotkey_bindings(),
+            overlay: OverlaySettings::default(),
         }
     }
 }
@@ -899,6 +1078,11 @@ impl HeadsetSettings {
         }
         self.hotkeys
             .retain(|k, _| HOTKEY_SPECS.iter().any(|s| s.key == k));
+        self.overlay.opacity_pct = self.overlay.opacity_pct.clamp(50, 100);
+        self.overlay.duration_ds = self.overlay.duration_ds.clamp(10, 50);
+        self.overlay.scale_pct = self.overlay.scale_pct.clamp(75, 140);
+        self.overlay.offset_x = self.overlay.offset_x.clamp(-240, 240);
+        self.overlay.offset_y = self.overlay.offset_y.clamp(-240, 240);
     }
 
     pub fn hotkey_for(&self, key: &str) -> HotkeyBinding {
@@ -909,9 +1093,10 @@ impl HeadsetSettings {
             .unwrap_or(HotkeyBinding {
                 ctrl: true,
                 alt: true,
-                shift: false,
+                shift: true,
                 win: false,
                 vk: b'F' as u32,
+                notify: false,
             })
     }
 
@@ -1052,7 +1237,8 @@ impl HeadsetSettings {
             spatial_amt: self.spatial_pct as f32 / 100.0,
             pitch_on: self.pitch_enabled,
             pitch_semitones: self.pitch_semitones,
-            pitch_preserve_formants: self.pitch_preserve_formants,
+            // Natural Voice UI is temporarily archived so Pitch stays 100% original RobX / Boom3D.
+            pitch_preserve_formants: false,
             mic_enc_on: self.mic_enc_enabled,
             mic_enc_strength: self.mic_enc_pct as f32 / 100.0,
             mic_hpf_on: self.mic_high_pass,
@@ -1693,33 +1879,210 @@ pub fn export_profiles_json(s: &HeadsetSettings) -> Result<String, String> {
     serde_json::to_string_pretty(&bundle).map_err(|e| format!("Failed serializing profiles: {e}"))
 }
 
-/// Imports EQ custom profiles and per-device audio profiles from a FirmX JSON bundle.
+/// Imports EQ custom profiles and per-device audio profiles from a FirmX JSON bundle,
+/// or falls back cleanly to importing Boom 3D `Boom.json` Studio Effects settings.
 /// Returns `(custom_profiles_imported, device_profiles_imported)`.
 pub fn import_profiles_json(json: &str, s: &mut HeadsetSettings) -> Result<(usize, usize), String> {
-    let bundle: FirmXProfileBundle = serde_json::from_str(json)
-        .map_err(|e| format!("Invalid FirmX profile JSON file: {e}"))?;
-    let mut eq_added = 0usize;
-    for prof in bundle.custom_profiles {
-        let nm = prof.name.trim().to_string();
-        if nm.is_empty() {
-            continue;
+    if let Ok(bundle) = serde_json::from_str::<FirmXProfileBundle>(json) {
+        let mut eq_added = 0usize;
+        for prof in bundle.custom_profiles {
+            let nm = prof.name.trim().to_string();
+            if nm.is_empty() {
+                continue;
+            }
+            if let Some(existing) = s.custom_profiles.iter_mut().find(|p| p.name == nm) {
+                existing.gains_db = prof.gains_db;
+            } else {
+                s.custom_profiles.push(CustomEqProfile {
+                    name: nm,
+                    gains_db: prof.gains_db,
+                });
+            }
+            eq_added += 1;
         }
-        if let Some(existing) = s.custom_profiles.iter_mut().find(|p| p.name == nm) {
-            existing.gains_db = prof.gains_db;
-        } else {
-            s.custom_profiles.push(CustomEqProfile {
-                name: nm,
-                gains_db: prof.gains_db,
-            });
+        let dev_added = bundle.device_profiles.len();
+        for (k, v) in bundle.device_profiles {
+            s.device_profiles.insert(k, v);
         }
-        eq_added += 1;
+        s.sanitize();
+        return Ok((eq_added, dev_added));
     }
-    let dev_added = bundle.device_profiles.len();
-    for (k, v) in bundle.device_profiles {
-        s.device_profiles.insert(k, v);
+
+    // Fallback: Boom 3D `Boom.json` config file
+    let val: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| format!("Invalid FirmX or Boom 3D JSON file: {e}"))?;
+    let Some(fx) = val.get("Effects").and_then(|v| v.as_object()) else {
+        return Err("Unrecognized JSON file (expected FirmX profile bundle or Boom 3D Boom.json).".to_string());
+    };
+    let bool_of = |k: &str| fx.get(k).and_then(|v| v.as_bool());
+    let f32_of = |k: &str| fx.get(k).and_then(|v| v.as_f64()).map(|n| n as f32);
+
+    if let Some(b) = bool_of("IsAmbienceOn") {
+        s.ambience_enabled = b;
+    }
+    if let Some(v) = f32_of("AmbienceValue") {
+        s.ambience_pct = (v.clamp(0.0, 1.0) * 100.0).round() as u8;
+    }
+    if let Some(b) = bool_of("IsFidelityOn") {
+        s.fidelity_enabled = b;
+    }
+    if let Some(v) = f32_of("FidelityValue") {
+        s.fidelity_pct = (v.clamp(0.0, 1.0) * 100.0).round() as u8;
+    }
+    if let Some(b) = bool_of("IsNightModeOn") {
+        s.night_mode_enabled = b;
+    }
+    if let Some(v) = f32_of("NightModeValue") {
+        s.night_mode_pct = (v.clamp(0.0, 1.0) * 100.0).round() as u8;
+    }
+    if let Some(b) = bool_of("IsSpatialOn") {
+        s.spatial_enabled = b;
+    }
+    if let Some(v) = f32_of("SpatialValue") {
+        s.spatial_pct = (v.clamp(0.0, 1.0) * 100.0).round() as u8;
+    }
+    if let Some(b) = bool_of("IsPitchOn") {
+        s.pitch_enabled = b;
+    }
+    if let Some(v) = f32_of("PitchValue") {
+        s.pitch_semitones = v.clamp(-12.0, 12.0);
     }
     s.sanitize();
-    Ok((eq_added, dev_added))
+    Ok((0, 1))
+}
+
+/// Imports custom 10-band EQ presets directly from Boom 3D's `BoomDB.sqlite` database
+/// using Windows' built-in `winsqlite3.dll` (read-only, zero extra crate dependencies).
+#[cfg(windows)]
+pub fn import_boom3d_sqlite(path: &Path, s: &mut HeadsetSettings) -> Result<(usize, usize), String> {
+    use core::ffi::{c_char, c_void, CStr};
+    use std::ffi::CString;
+    use std::ptr::{null, null_mut};
+
+    const SQLITE_OPEN_READONLY: i32 = 0x0000_0001;
+    const SQLITE_ROW: i32 = 100;
+
+    #[link(name = "winsqlite3")]
+    extern "system" {
+        fn sqlite3_open_v2(
+            filename: *const c_char,
+            pp_db: *mut *mut c_void,
+            flags: i32,
+            z_vfs: *const c_char,
+        ) -> i32;
+        fn sqlite3_prepare_v2(
+            db: *mut c_void,
+            z_sql: *const c_char,
+            n_byte: i32,
+            pp_stmt: *mut *mut c_void,
+            pz_tail: *mut *const c_char,
+        ) -> i32;
+        fn sqlite3_step(stmt: *mut c_void) -> i32;
+        fn sqlite3_column_text(stmt: *mut c_void, col: i32) -> *const u8;
+        fn sqlite3_column_double(stmt: *mut c_void, col: i32) -> f64;
+        fn sqlite3_finalize(stmt: *mut c_void) -> i32;
+        fn sqlite3_close(db: *mut c_void) -> i32;
+    }
+
+    let path_str = path.to_string_lossy().to_string();
+    let c_path = CString::new(path_str).map_err(|_| "Invalid BoomDB.sqlite path.".to_string())?;
+    let mut db: *mut c_void = null_mut();
+    unsafe {
+        if sqlite3_open_v2(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, null()) != 0 || db.is_null() {
+            if !db.is_null() {
+                sqlite3_close(db);
+            }
+            return Err("Could not open BoomDB.sqlite read-only.".to_string());
+        }
+        let sql_custom = CString::new(
+            "SELECT Title, S3, S6, S9, S12, S15, S18, S21, S24, S27, S30 FROM EQNormalData WHERE EQType = 'My Presets'",
+        )
+        .unwrap();
+        let mut stmt: *mut c_void = null_mut();
+        let mut rc = sqlite3_prepare_v2(db, sql_custom.as_ptr(), -1, &mut stmt, null_mut());
+        if rc != 0 || stmt.is_null() {
+            sqlite3_close(db);
+            return Err("BoomDB.sqlite is missing the expected EQNormalData table.".to_string());
+        }
+        let mut imported = 0usize;
+        let read_rows = |st: *mut c_void, out: &mut Vec<CustomEqProfile>| {
+            while sqlite3_step(st) == SQLITE_ROW {
+                let raw_t = sqlite3_column_text(st, 0);
+                if raw_t.is_null() {
+                    continue;
+                }
+                let title = CStr::from_ptr(raw_t as *const c_char)
+                    .to_string_lossy()
+                    .trim()
+                    .chars()
+                    .take(28)
+                    .collect::<String>();
+                if title.is_empty() {
+                    continue;
+                }
+                let mut gains = [0.0_f32; 10];
+                for i in 0..10 {
+                    let g = sqlite3_column_double(st, (i + 1) as i32) as f32;
+                    gains[i] = if g.is_finite() {
+                        ((g * 10.0).round() * 0.1).clamp(-12.0, 12.0)
+                    } else {
+                        0.0
+                    };
+                }
+                out.push(CustomEqProfile {
+                    name: title,
+                    gains_db: gains,
+                });
+            }
+        };
+        let mut rows = Vec::new();
+        read_rows(stmt, &mut rows);
+        let _ = sqlite3_finalize(stmt);
+
+        if rows.is_empty() {
+            let sql_all = CString::new(
+                "SELECT Title, S3, S6, S9, S12, S15, S18, S21, S24, S27, S30 FROM EQNormalData",
+            )
+            .unwrap();
+            let mut stmt2: *mut c_void = null_mut();
+            rc = sqlite3_prepare_v2(db, sql_all.as_ptr(), -1, &mut stmt2, null_mut());
+            if rc == 0 && !stmt2.is_null() {
+                read_rows(stmt2, &mut rows);
+                let _ = sqlite3_finalize(stmt2);
+            }
+        }
+        let _ = sqlite3_close(db);
+
+        for prof in rows {
+            if let Some(existing) = s.custom_profiles.iter_mut().find(|p| p.name == prof.name) {
+                existing.gains_db = prof.gains_db;
+            } else {
+                s.custom_profiles.push(prof);
+            }
+            imported += 1;
+        }
+        s.sanitize();
+        if imported == 0 {
+            Err("No custom EQ presets found inside BoomDB.sqlite.".to_string())
+        } else {
+            Ok((imported, 0))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn import_boom3d_sqlite(_path: &Path, _s: &mut HeadsetSettings) -> Result<(usize, usize), String> {
+    Err("BoomDB.sqlite import is only supported on Windows.".to_string())
+}
+
+pub fn boom3d_default_dir() -> Option<PathBuf> {
+    let base = std::env::var("LOCALAPPDATA").ok()?;
+    let cand = PathBuf::from(base).join("Boom 3D");
+    if cand.is_dir() {
+        Some(cand)
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -1817,10 +2180,11 @@ mod win_file_dialog {
 
     pub fn open_json() -> Option<PathBuf> {
         let mut buf = vec![0u16; 1024];
-        let filter: Vec<u16> = "FirmX Profiles (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+        let filter: Vec<u16> = "All Supported Profiles (*.json;*.sqlite)\0*.json;*.sqlite\0FirmX Profiles (*.json)\0*.json\0Boom 3D Database (*.sqlite)\0*.sqlite\0All Files (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
-        let title = wide_nul("Import FirmX Audio Profiles");
+        let title = wide_nul("Import FirmX or Boom 3D Audio Profiles");
+        let init_dir_w = super::boom3d_default_dir().map(|p| wide_nul(&p.to_string_lossy()));
         let mut ofn = OPENFILENAMEW {
             lStructSize: size_of::<OPENFILENAMEW>() as u32,
             hwndOwner: null_mut(),
@@ -1833,7 +2197,7 @@ mod win_file_dialog {
             nMaxFile: buf.len() as u32,
             lpstrFileTitle: null_mut(),
             nMaxFileTitle: 0,
-            lpstrInitialDir: null(),
+            lpstrInitialDir: init_dir_w.as_ref().map_or(null(), |w| w.as_ptr()),
             lpstrTitle: title.as_ptr(),
             Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
             nFileOffset: 0,
@@ -3048,7 +3412,11 @@ mod tests {
     #[test]
     fn auto_preamp_uses_boom3d_transparent_headroom_and_manual_trim() {
         let mut s = HeadsetSettings::default();
+        assert!(!s.auto_preamp, "Auto Volume Protection must default OFF");
+        assert_eq!(s.auto_protection_cut_db(), 0.0);
         assert_eq!(effective_preamp_db(&s), 0.0);
+
+        s.auto_preamp = true;
         assert!((s.auto_protection_cut_db() - (-1.3)).abs() < 0.01);
 
         s.apply_preset(EqPreset::FpsFootsteps); // max +4.5 dB: no heavy static -5 dB slam
@@ -3237,6 +3605,8 @@ mod tests {
         assert_eq!(s.eq_gains_db[9], 12.0);
         assert!(s.delete_custom_profile("My Bass"));
         assert!(!s.custom_profiles.iter().any(|p| p.name == "My Bass"));
+        assert_eq!(s.auto_protection_cut_db(), 0.0);
+        s.auto_preamp = true;
         assert!((s.auto_protection_cut_db() - (-1.3)).abs() < 0.01);
 
         let txt = generate_eq_apo_txt_with_paths(

@@ -3,7 +3,7 @@ members = [".", "robx_dsp"]
 
 [package]
 name = "FirmX"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 authors = ["robroid"]
 description = "FirmX multi-device Windows peripheral & RobX Audio suite (RobX / Rob3D, Ajazz AJ139 Pro 4K, Fantech Studio Pro WHG03P)"
@@ -13,6 +13,7 @@ name = "FirmX"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 robx_dsp = { path = "robx_dsp" }
 eframe = { version = "0.31.1", default-features = false, features = [
     "default_fonts",

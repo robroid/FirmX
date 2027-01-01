@@ -1044,11 +1044,20 @@ impl FirmXApp {
                                             ui.label(txt_med("Depth", 10.6, INK_HIGH))
                                                 .on_hover_text("Controls how strong the 3D surround, rear wrap & room sound feel (0% = dry, 100% = full 7.1).");
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                ui.label(txt_semi(
-                                                    format!("{}%", self.hs_draft.surround_intensity_pct),
-                                                    10.4,
-                                                    INK_PURE,
-                                                ));
+                                                if crate::app::editable_num_chip_u8(
+                                                    ui,
+                                                    "rob3d_depth_chip",
+                                                    &mut self.hs_draft.surround_intensity_pct,
+                                                    0,
+                                                    100,
+                                                    "%",
+                                                    42.0,
+                                                    19.0,
+                                                    active,
+                                                ) {
+                                                    self.push_hs_live();
+                                                    self.push_hs_dsp(true);
+                                                }
                                                 if let Some((rec_d, _)) = rec_dw {
                                                     let at_rec = self.hs_draft.surround_intensity_pct == rec_d;
                                                     ui.add_space(5.0);
@@ -1113,11 +1122,20 @@ impl FirmXApp {
                                             ui.label(txt_med("Width", 10.6, INK_HIGH))
                                                 .on_hover_text("Controls how far left & right speakers spread away from your ears (0% = close/centered, 100% = wide).");
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                ui.label(txt_semi(
-                                                    format!("{}%", self.hs_draft.surround_width_pct),
-                                                    10.4,
-                                                    INK_PURE,
-                                                ));
+                                                if crate::app::editable_num_chip_u8(
+                                                    ui,
+                                                    "rob3d_width_chip",
+                                                    &mut self.hs_draft.surround_width_pct,
+                                                    0,
+                                                    100,
+                                                    "%",
+                                                    42.0,
+                                                    19.0,
+                                                    active,
+                                                ) {
+                                                    self.push_hs_live();
+                                                    self.push_hs_dsp(true);
+                                                }
                                                 if let Some((_, rec_w)) = rec_dw {
                                                     let at_rec = self.hs_draft.surround_width_pct == rec_w;
                                                     ui.add_space(5.0);
@@ -1179,11 +1197,20 @@ impl FirmXApp {
                             ui.add_space(4.0);
                             ui.label(txt_reg("Optional · low-end weight", 9.6, INK_DIM));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(txt_semi(
-                                    format!("{}%", self.hs_draft.bass_boost_pct),
-                                    10.4,
-                                    INK_PURE,
-                                ));
+                                if crate::app::editable_num_chip_u8(
+                                    ui,
+                                    "rob3d_bass_chip",
+                                    &mut self.hs_draft.bass_boost_pct,
+                                    0,
+                                    100,
+                                    "%",
+                                    44.0,
+                                    19.0,
+                                    ui.is_enabled(),
+                                ) {
+                                    self.push_hs_live();
+                                    self.push_hs_dsp(true);
+                                }
                             });
                         });
                         let rb = crate::app::mono_slider_u8(ui, &mut self.hs_draft.bass_boost_pct, 0, 100);
@@ -1476,11 +1503,7 @@ impl FirmXApp {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.label(txt_med("Pitch", 11.6, if p_on { INK_PURE } else { INK_HIGH }));
-                            let pitch_sub = if self.hs_draft.pitch_preserve_formants {
-                                "Keeps vocals natural while shifting key"
-                            } else {
-                                "Shifts key up or down (-12.00 to +12.00)"
-                            };
+                            let pitch_sub = "Shifts key up or down (-12.00 to +12.00)";
                             ui.label(txt_reg(pitch_sub, 9.6, INK_DIM));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1491,30 +1514,29 @@ impl FirmXApp {
                             }
                             ui.add_space(6.0);
                             ui.add_enabled_ui(p_on, |ui| {
-                                ui.spacing_mut().interact_size.x = 62.0;
-                                let dv_st = ui
-                                    .add(
-                                        egui::DragValue::new(&mut p_st)
-                                            .range(-12.0..=12.0)
-                                            .speed(0.01)
-                                            .fixed_decimals(2)
-                                            .custom_formatter(|n, _| {
-                                                if n > 0.004 {
-                                                    format!("+{n:.2}")
-                                                } else if n.abs() < 0.004 {
-                                                    "0.00".to_string()
-                                                } else {
-                                                    format!("{n:.2}")
-                                                }
-                                            }),
-                                    )
-                                    .on_hover_text("Click to type an exact value (-12.00 to +12.00, e.g. -1.53) or drag finely");
-                                if dv_st.changed() {
+                                let pitch_lbl = if p_st > 0.004 {
+                                    format!("+{p_st:.2}")
+                                } else if p_st.abs() < 0.004 {
+                                    "0.00".to_string()
+                                } else {
+                                    format!("{p_st:.2}")
+                                };
+                                if crate::app::editable_num_chip_f32(
+                                    ui,
+                                    "robx_pitch_chip",
+                                    &mut p_st,
+                                    -12.0,
+                                    12.0,
+                                    0.1,
+                                    2,
+                                    &pitch_lbl,
+                                    58.0,
+                                    20.0,
+                                    p_on,
+                                ) {
                                     self.hs_draft.pitch_semitones =
                                         ((p_st * 100.0).round() * 0.01).clamp(-12.0, 12.0);
                                     self.push_hs_live();
-                                }
-                                if dv_st.drag_stopped() || dv_st.lost_focus() {
                                     pitch_commit = true;
                                 }
                             });
@@ -1575,107 +1597,42 @@ impl FirmXApp {
                         }
                     });
 
-                    // Row 3: Decrement (-1), Reset (0.00), Increment (+1) + Centered Natural Voice toggle
+                    // Row 3: Centered pitch step buttons (-1.00, -0.10, 0.00, +0.10, +1.00)
+                    // (Natural Voice button intentionally archived until future DSP revisit.)
                     ui.add_enabled_ui(p_on, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let cur = self.hs_draft.pitch_semitones;
                             let chip_h = 21.0_f32;
-                            if crate::app::chip_button(ui, "-1", false, vec2(38.0, chip_h))
-                                .on_hover_text("Decrease pitch by 1.00 (keeps decimals, e.g. +0.47 -> -0.53 -> -1.53)")
-                                .clicked()
-                            {
-                                let next = (((cur - 1.0) * 100.0).round() * 0.01).clamp(-12.0, 12.0);
-                                self.hs_draft.pitch_semitones = if next.abs() < 0.005 { 0.0 } else { next };
-                                self.push_hs_live();
-                                pitch_commit = true;
-                            }
-                            if crate::app::chip_button(ui, "0.00", cur.abs() < 0.005, vec2(44.0, chip_h))
-                                .on_hover_text("Reset pitch to 0.00")
-                                .clicked()
-                            {
-                                self.hs_draft.pitch_semitones = 0.0;
-                                self.push_hs_live();
-                                pitch_commit = true;
-                            }
-                            if crate::app::chip_button(ui, "+1", false, vec2(38.0, chip_h))
-                                .on_hover_text("Increase pitch by 1.00 (keeps decimals, e.g. -1.53 -> -0.53 -> +0.47)")
-                                .clicked()
-                            {
-                                let next = (((cur + 1.0) * 100.0).round() * 0.01).clamp(-12.0, 12.0);
-                                self.hs_draft.pitch_semitones = if next.abs() < 0.005 { 0.0 } else { next };
-                                self.push_hs_live();
-                                pitch_commit = true;
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let fm_on = self.hs_draft.pitch_preserve_formants;
-                                let (fr, fresp) =
-                                    ui.allocate_exact_size(vec2(102.0, chip_h), Sense::click());
-                                let f_hov = fresp.hovered();
-                                if f_hov {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if fresp
-                                    .on_hover_text(
-                                        "True-Envelope vocal formant preservation: keeps singing & spoken voices natural (no chipmunk or deep-monster tone) while keeping bass and air crisp.",
-                                    )
+                            let gap = 4.0_f32;
+                            let w_step = 48.0_f32;
+                            let w_fine = 46.0_f32;
+                            let w_zero = 44.0_f32;
+                            let total_w = w_step * 2.0 + w_fine * 2.0 + w_zero + gap * 4.0;
+                            let pad_l = ((ui.available_width() - total_w) * 0.5).max(0.0);
+                            ui.add_space(pad_l);
+                            ui.spacing_mut().item_spacing.x = gap;
+                            let cur = self.hs_draft.pitch_semitones;
+                            let steps: [(&str, f32, f32, bool, &str); 5] = [
+                                ("-1.00", -1.0, w_step, false, "Decrease pitch by 1.00 (keeps decimals)"),
+                                ("-0.10", -0.1, w_fine, false, "Decrease pitch by 0.10"),
+                                ("0.00", 0.0, w_zero, cur.abs() < 0.005, "Reset pitch to 0.00"),
+                                ("+0.10", 0.1, w_fine, false, "Increase pitch by 0.10"),
+                                ("+1.00", 1.0, w_step, false, "Increase pitch by 1.00 (keeps decimals)"),
+                            ];
+                            for (lbl, delta, w, active, tip) in steps {
+                                if crate::app::chip_button(ui, lbl, active, vec2(w, chip_h))
+                                    .on_hover_text(tip)
                                     .clicked()
                                 {
-                                    self.hs_draft.pitch_preserve_formants = !fm_on;
+                                    let next = if delta == 0.0 {
+                                        0.0
+                                    } else {
+                                        (((cur + delta) * 100.0).round() * 0.01).clamp(-12.0, 12.0)
+                                    };
+                                    self.hs_draft.pitch_semitones = if next.abs() < 0.005 { 0.0 } else { next };
                                     self.push_hs_live();
                                     pitch_commit = true;
                                 }
-                                let fp = ui.painter();
-                                fp.rect_filled(
-                                    fr,
-                                    CornerRadius::same(6),
-                                    if fm_on {
-                                        Color32::from_rgb(26, 28, 36)
-                                    } else if f_hov {
-                                        BG_HOVER
-                                    } else {
-                                        BG_VOID
-                                    },
-                                );
-                                fp.rect_stroke(
-                                    fr,
-                                    CornerRadius::same(6),
-                                    Stroke::new(
-                                        0.9_f32,
-                                        if fm_on {
-                                            Color32::from_rgb(84, 88, 104)
-                                        } else if f_hov {
-                                            BORDER_STRONG
-                                        } else {
-                                            BORDER_SUB
-                                        },
-                                    ),
-                                    StrokeKind::Inside,
-                                );
-                                let txt_col = if fm_on { INK_PURE } else { INK_MID };
-                                let galley = fp.layout_no_wrap(
-                                    "Natural Voice".to_string(),
-                                    font_med(9.6),
-                                    txt_col,
-                                );
-                                let dot_r = 2.6_f32;
-                                let dot_gap = 6.0_f32;
-                                let content_w = dot_r * 2.0 + dot_gap + galley.size().x;
-                                let start_x = fr.center().x - content_w * 0.5;
-                                fp.circle_filled(
-                                    pos2(start_x + dot_r, fr.center().y),
-                                    dot_r,
-                                    if fm_on { INK_PURE } else { INK_DIM },
-                                );
-                                fp.galley(
-                                    pos2(
-                                        start_x + dot_r * 2.0 + dot_gap,
-                                        fr.center().y - galley.size().y * 0.5,
-                                    ),
-                                    galley,
-                                    txt_col,
-                                );
-                            });
+                            }
                         });
                     });
 
@@ -1714,7 +1671,22 @@ impl FirmXApp {
                                 }
                                 ui.add_space(6.0);
                             }
-                            ui.label(txt_semi(lbl, 10.4, INK_MID));
+                            let mut b_edit = b;
+                            if crate::app::editable_num_chip_i8(
+                                ui,
+                                "rob3d_balance_chip",
+                                &mut b_edit,
+                                -100,
+                                100,
+                                &lbl,
+                                56.0,
+                                19.0,
+                                ui.is_enabled(),
+                            ) {
+                                self.hs_draft.balance_pct = b_edit;
+                                self.push_hs_live();
+                                self.push_hs_dsp(true);
+                            }
                         });
                     });
                     let mut bal_f = self.hs_draft.balance_pct as f32;
@@ -1838,7 +1810,7 @@ impl FirmXApp {
                             }
                             ui.add_space(6.0);
                             if outline_button(ui, "Import", vec2(58.0, 24.0))
-                                .on_hover_text("Import EQ & per-device profiles from a FirmX JSON file")
+                                .on_hover_text("Import FirmX (.json) or Boom 3D (BoomDB.sqlite / Boom.json) profiles")
                                 .clicked()
                             {
                                 self.send_hs(HeadsetCommand::ImportProfilesJson);
@@ -2607,8 +2579,35 @@ impl FirmXApp {
                     self.robx_eq_focused = false;
                 }
 
+                let mut disp_gains = [0.0_f32; 10];
+                let mut eq_animating = false;
+                for i in 0..10 {
+                    let tgt = self.hs_draft.eq_gains_db[i];
+                    let anim_id = ui.id().with(("robx_eq_band_anim", i));
+                    let is_dragging_this = self.robx_eq_drag_moved
+                        && self.robx_eq_selected_band == i
+                        && ctx.input(|inp| inp.pointer.any_down());
+                    let cur = if is_dragging_this {
+                        ctx.animate_value_with_time(anim_id, tgt, 0.0)
+                    } else {
+                        ctx.animate_value_with_time(anim_id, tgt, 0.22)
+                    };
+                    if (cur - tgt).abs() > 0.008 {
+                        eq_animating = true;
+                    }
+                    disp_gains[i] = cur;
+                }
+                let eq_on_t = ctx.animate_bool_with_time(
+                    ui.id().with("robx_eq_enabled_fade"),
+                    eq_enabled,
+                    0.18,
+                );
+                if eq_animating {
+                    ctx.request_repaint();
+                }
+
                 let pts: Vec<Pos2> = (0..10)
-                    .map(|i| band_pt(i, self.hs_draft.eq_gains_db[i]))
+                    .map(|i| band_pt(i, disp_gains[i]))
                     .collect();
                 let mut curve: Vec<Pos2> = Vec::with_capacity(110);
                 for i in 0..9 {
@@ -2700,19 +2699,18 @@ impl FirmXApp {
                         }
                     }
 
-                    // FirmX Monochrome dual titanium-boost / cool-slate-cut shaded curve fill
+                    // FirmX Monochrome dual titanium-boost / cool-slate-cut shaded curve fill (animated fade)
                     let mut fill_mesh = egui::Mesh::default();
                     for seg in 0..(curve.len().saturating_sub(1)) {
                         let a = curve[seg];
                         let b = curve[seg + 1];
                         let col_for = |y: f32| -> Color32 {
-                            if !eq_enabled {
-                                Color32::from_white_alpha(10)
-                            } else if y <= zero_y {
+                            let active_col = if y <= zero_y {
                                 Color32::from_white_alpha(38)
                             } else {
                                 Color32::from_rgba_unmultiplied(110, 118, 138, 28)
-                            }
+                            };
+                            crate::app::lerp_color(Color32::from_white_alpha(10), active_col, eq_on_t)
                         };
                         let idx0 = fill_mesh.vertices.len() as u32;
                         fill_mesh.colored_vertex(a, col_for(a.y));
@@ -2724,23 +2722,28 @@ impl FirmXApp {
                     }
                     p.add(egui::Shape::mesh(fill_mesh));
 
-                    let curve_col = if eq_enabled { INK_PURE } else { INK_DIM };
-                    let glow_col = if eq_enabled {
-                        Color32::from_white_alpha(32)
-                    } else {
-                        Color32::from_white_alpha(8)
-                    };
+                    let curve_col = crate::app::lerp_color(INK_DIM, INK_PURE, eq_on_t);
+                    let glow_col = crate::app::lerp_color(
+                        Color32::from_white_alpha(8),
+                        Color32::from_white_alpha(32),
+                        eq_on_t,
+                    );
                     p.add(egui::Shape::line(curve.clone(), Stroke::new(5.5_f32, glow_col)));
                     p.add(egui::Shape::line(curve, Stroke::new(1.9_f32, curve_col)));
 
-                    // Vertical stems + Ring-Outline Halo Circle Nodes with live dB numbers inside!
+                    // Vertical stems + Ring-Outline Halo Circle Nodes with smooth animated radii & live dB numbers!
                     for i in 0..10 {
-                        let g = self.hs_draft.eq_gains_db[i];
+                        let g = disp_gains[i];
                         let pt = pts[i];
                         let is_sel = self.robx_eq_focused && self.robx_eq_selected_band == i;
                         let is_hov = hovered_band == Some(i);
                         let is_nonzero = g.abs() >= 0.05;
-                        let r_circle = if is_sel || is_hov { 17.2_f32 } else { 15.8_f32 };
+                        let r_target = if is_sel || is_hov { 17.4_f32 } else { 15.8_f32 };
+                        let r_circle = ctx.animate_value_with_time(
+                            ui.id().with(("robx_eq_node_r", i)),
+                            r_target,
+                            0.12,
+                        );
 
                         if is_nonzero {
                             p.line_segment(
@@ -3081,22 +3084,23 @@ impl FirmXApp {
                                                                 ));
                                                             });
                                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                                ui.spacing_mut().interact_size.x = 56.0;
-                                                                let dv = ui
-                                                                    .add(
-                                                                        egui::DragValue::new(&mut trim)
-                                                                            .range(-12.0..=6.0)
-                                                                            .speed(0.1)
-                                                                            .fixed_decimals(1)
-                                                                            .suffix(" dB"),
-                                                                    )
-                                                                    .on_hover_text("Click to type exact output gain (-12.0 to +6.0 dB)");
-                                                                if dv.changed() {
+                                                                let trim_lbl = format!("{trim:+.1} dB");
+                                                                if crate::app::editable_num_chip_f32(
+                                                                    ui,
+                                                                    "robx_eq_gain_chip",
+                                                                    &mut trim,
+                                                                    -12.0,
+                                                                    6.0,
+                                                                    0.5,
+                                                                    1,
+                                                                    &trim_lbl,
+                                                                    58.0,
+                                                                    20.0,
+                                                                    ui.is_enabled(),
+                                                                ) {
                                                                     self.hs_draft.manual_preamp_db =
                                                                         ((trim * 10.0).round() * 0.1).clamp(-12.0, 6.0);
                                                                     self.push_hs_live();
-                                                                }
-                                                                if dv.drag_stopped() || dv.lost_focus() {
                                                                     preamp_commit = true;
                                                                 }
                                                                 if trim_active {
@@ -3822,14 +3826,28 @@ impl FirmXApp {
                 let muted = self.hs_snap.render_muted;
                 let db = self.hs_snap.render_vol_db;
                 ui.horizontal(|ui| {
-                    let big = if !has_out {
-                        "--".to_string()
-                    } else if muted {
-                        "MUTED".to_string()
+                    if !has_out || muted {
+                        let big = if !has_out { "--" } else { "MUTED" };
+                        ui.label(txt_semi(big, 20.0, INK_DIM));
                     } else {
-                        format!("{}%", self.hs_snap.render_vol_pct)
-                    };
-                    ui.label(txt_semi(big, 20.0, if muted || !has_out { INK_DIM } else { INK_PURE }));
+                        let mut v_chip = self.hs_snap.render_vol_pct;
+                        if crate::app::editable_num_chip_u8(
+                            ui,
+                            "hs_sound_vol_chip",
+                            &mut v_chip,
+                            0,
+                            100,
+                            "%",
+                            56.0,
+                            24.0,
+                            has_out,
+                        ) {
+                            let prev_v = self.hs_snap.render_vol_pct;
+                            self.emit_volume_sfx(prev_v, v_chip);
+                            self.hs_snap.render_vol_pct = v_chip;
+                            self.send_hs(HeadsetCommand::SetRenderVolume(v_chip as f32 / 100.0));
+                        }
+                    }
                     ui.add_space(8.0);
                     ui.label(txt_reg(format!("{db:+.1} dB"), 10.6, INK_MID));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3851,9 +3869,13 @@ impl FirmXApp {
                 ui.add_enabled_ui(has_out, |ui| {
                     let resp = crate::app::mono_slider_raw(ui, &mut vol_pct, 0.0, 100.0);
                     if resp.changed() {
+                        let prev_v = self.hs_snap.render_vol_pct;
                         let v = vol_pct.round().clamp(0.0, 100.0) as u8;
-                        self.hs_snap.render_vol_pct = v;
-                        self.send_hs(HeadsetCommand::SetRenderVolume(v as f32 / 100.0));
+                        if v != prev_v {
+                            self.emit_volume_sfx(prev_v, v);
+                            self.hs_snap.render_vol_pct = v;
+                            self.send_hs(HeadsetCommand::SetRenderVolume(v as f32 / 100.0));
+                        }
                     }
                 });
                 draw_level_meter(
@@ -4048,26 +4070,24 @@ impl FirmXApp {
             });
             ui.add_space(6.0);
 
-            let cur_cap = match self.hs_draft.target_capture_id.as_deref() {
-                None => {
+            let active_cap_id = self.hs_snap.capture_guid.clone().or_else(|| self.hs_draft.target_capture_id.clone());
+            let cur_cap = active_cap_id
+                .as_deref()
+                .and_then(|id| capture_devices.iter().find(|d| d.id == id))
+                .map(|d| truncate_name(&d.name, 36))
+                .or_else(|| {
                     if self.hs_snap.capture_name.is_empty() {
-                        "Auto (Windows Default Mic)".to_string()
+                        None
                     } else {
-                        format!("Auto · {}", truncate_name(&self.hs_snap.capture_name, 30))
+                        Some(truncate_name(&self.hs_snap.capture_name, 36))
                     }
-                }
-                Some(id) => capture_devices
-                    .iter()
-                    .find(|d| d.id == id)
-                    .map(|d| truncate_name(&d.name, 36))
-                    .unwrap_or_else(|| "Selected Mic (Offline)".to_string()),
-            };
-            let mut chosen = self.hs_draft.target_capture_id.clone();
+                })
+                .unwrap_or_else(|| "No Microphone Found".to_string());
+            let mut chosen = active_cap_id.clone();
             egui::ComboBox::from_id_salt("robx_target_capture_combo")
                 .width(ui.available_width())
                 .selected_text(txt_med(cur_cap, 11.2, INK_HIGH))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut chosen, None, "Auto (WHG03P / Windows Default)");
                     for d in &capture_devices {
                         let tag = if d.is_default {
                             format!("{} [Default]", d.name)
@@ -4077,23 +4097,36 @@ impl FirmXApp {
                         ui.selectable_value(&mut chosen, Some(d.id.clone()), tag);
                     }
                 });
-            if chosen != self.hs_draft.target_capture_id {
-                self.hs_draft.target_capture_id = chosen;
-                self.push_hs_dsp(false);
+            if chosen != active_cap_id {
+                if let Some(cid) = chosen {
+                    self.hs_draft.target_capture_id = Some(cid.clone());
+                    self.send_hs(HeadsetCommand::SelectCaptureDevice(Some(cid)));
+                }
             }
 
             ui.add_space(8.0);
             inset_system_card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(txt_semi(
-                        if muted {
-                            "MUTED".to_string()
-                        } else {
-                            format!("{}%", self.hs_snap.capture_vol_pct)
-                        },
-                        20.0,
-                        if muted { INK_DIM } else { INK_PURE },
-                    ));
+                    if muted || !has_mic {
+                        let big = if !has_mic { "--" } else { "MUTED" };
+                        ui.label(txt_semi(big, 20.0, INK_DIM));
+                    } else {
+                        let mut m_chip = self.hs_snap.capture_vol_pct;
+                        if crate::app::editable_num_chip_u8(
+                            ui,
+                            "mic_studio_vol_chip",
+                            &mut m_chip,
+                            0,
+                            100,
+                            "%",
+                            56.0,
+                            24.0,
+                            has_mic,
+                        ) {
+                            self.hs_snap.capture_vol_pct = m_chip;
+                            self.send_hs(HeadsetCommand::SetCaptureVolume(m_chip as f32 / 100.0));
+                        }
+                    }
                     ui.add_space(8.0);
                     ui.label(txt_reg(
                         format!("{:+.1} dB", self.hs_snap.capture_vol_db),
@@ -4174,11 +4207,23 @@ impl FirmXApp {
                     ui.horizontal(|ui| {
                         ui.label(txt_reg("Monitor volume", 10.8, INK_MID));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(txt_semi(
-                                format!("{}%", self.hs_draft.sidetone_gain_pct),
-                                10.8,
-                                INK_PURE,
-                            ));
+                            if crate::app::editable_num_chip_u8(
+                                ui,
+                                "mic_sidetone_chip",
+                                &mut self.hs_draft.sidetone_gain_pct,
+                                5,
+                                100,
+                                "%",
+                                46.0,
+                                20.0,
+                                st_on,
+                            ) && self.hs_snap.sidetone_active
+                            {
+                                self.send_hs(HeadsetCommand::SetSidetone {
+                                    enabled: true,
+                                    gain_pct: self.hs_draft.sidetone_gain_pct,
+                                });
+                            }
                         });
                     });
                     let rg = crate::app::mono_slider_u8(
@@ -4240,11 +4285,25 @@ impl FirmXApp {
                     ui.horizontal(|ui| {
                         ui.label(txt_reg("Mic volume boost", 10.6, INK_DIM));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(txt_semi(
-                                format!("{:+.1} dB", self.hs_draft.mic_preamp_db),
-                                10.6,
-                                INK_PURE,
-                            ));
+                            let mp_lbl = format!("{:+.1} dB", self.hs_draft.mic_preamp_db);
+                            if crate::app::editable_num_chip_f32(
+                                ui,
+                                "mic_preamp_db_chip",
+                                &mut self.hs_draft.mic_preamp_db,
+                                -6.0,
+                                12.0,
+                                0.5,
+                                1,
+                                &mp_lbl,
+                                56.0,
+                                20.0,
+                                ui.is_enabled(),
+                            ) {
+                                self.hs_draft.mic_preamp_db =
+                                    (self.hs_draft.mic_preamp_db * 2.0).round() * 0.5;
+                                self.push_hs_live();
+                                self.push_hs_dsp(false);
+                            }
                         });
                     });
                     let mut mp = self.hs_draft.mic_preamp_db;
@@ -4307,11 +4366,20 @@ impl FirmXApp {
                     ui.horizontal(|ui| {
                         ui.label(txt_reg("Suppression strength", 10.8, INK_MID));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(txt_semi(
-                                format!("{}%", self.hs_draft.mic_enc_pct),
-                                10.8,
-                                INK_PURE,
-                            ));
+                            if crate::app::editable_num_chip_u8(
+                                ui,
+                                "mic_enc_pct_chip",
+                                &mut self.hs_draft.mic_enc_pct,
+                                10,
+                                100,
+                                "%",
+                                46.0,
+                                20.0,
+                                e_on,
+                            ) {
+                                self.push_hs_live();
+                                self.push_hs_dsp(true);
+                            }
                         });
                     });
                     let re = crate::app::mono_slider_u8(ui, &mut self.hs_draft.mic_enc_pct, 10, 100);
@@ -4376,11 +4444,20 @@ impl FirmXApp {
                     ui.horizontal(|ui| {
                         ui.label(txt_reg("Effect wet/dry mix", 10.8, INK_MID));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(txt_semi(
-                                format!("{}%", self.hs_draft.mic_effect_mix_pct),
-                                10.8,
-                                INK_PURE,
-                            ));
+                            if crate::app::editable_num_chip_u8(
+                                ui,
+                                "mic_fx_mix_chip",
+                                &mut self.hs_draft.mic_effect_mix_pct,
+                                10,
+                                100,
+                                "%",
+                                46.0,
+                                20.0,
+                                cur_fx != MicEffect::Normal,
+                            ) {
+                                self.push_hs_live();
+                                self.push_hs_dsp(true);
+                            }
                         });
                     });
                     let rm = crate::app::mono_slider_u8(
@@ -5053,14 +5130,28 @@ impl FirmXApp {
                 let muted = self.hs_snap.render_muted;
                 let mut vol_pct = self.hs_snap.render_vol_pct as f32;
                 ui.horizontal(|ui| {
-                    let big = if !has_out {
-                        "--".to_string()
-                    } else if muted {
-                        "MUTED".to_string()
+                    if !has_out || muted {
+                        let big = if !has_out { "--" } else { "MUTED" };
+                        ui.label(txt_semi(big, 19.0, INK_DIM));
                     } else {
-                        format!("{}%", self.hs_snap.render_vol_pct)
-                    };
-                    ui.label(txt_semi(big, 19.0, if muted || !has_out { INK_DIM } else { INK_PURE }));
+                        let mut v_chip = self.hs_snap.render_vol_pct;
+                        if crate::app::editable_num_chip_u8(
+                            ui,
+                            "eng_out_vol_chip",
+                            &mut v_chip,
+                            0,
+                            100,
+                            "%",
+                            54.0,
+                            23.0,
+                            has_out,
+                        ) {
+                            let prev_v = self.hs_snap.render_vol_pct;
+                            self.emit_volume_sfx(prev_v, v_chip);
+                            self.hs_snap.render_vol_pct = v_chip;
+                            self.send_hs(HeadsetCommand::SetRenderVolume(v_chip as f32 / 100.0));
+                        }
+                    }
                     ui.add_space(6.0);
                     ui.label(txt_reg(format!("{:+.1} dB", self.hs_snap.render_vol_db), 10.4, INK_MID));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5082,9 +5173,13 @@ impl FirmXApp {
                 ui.add_enabled_ui(has_out, |ui| {
                     let r = crate::app::mono_slider_raw(ui, &mut vol_pct, 0.0, 100.0);
                     if r.changed() {
+                        let prev_v = self.hs_snap.render_vol_pct;
                         let v = vol_pct.round().clamp(0.0, 100.0) as u8;
-                        self.hs_snap.render_vol_pct = v;
-                        self.send_hs(HeadsetCommand::SetRenderVolume(v as f32 / 100.0));
+                        if v != prev_v {
+                            self.emit_volume_sfx(prev_v, v);
+                            self.hs_snap.render_vol_pct = v;
+                            self.send_hs(HeadsetCommand::SetRenderVolume(v as f32 / 100.0));
+                        }
                     }
                 });
                 draw_level_meter(
@@ -5144,14 +5239,26 @@ impl FirmXApp {
                 let mic_muted = self.hs_snap.capture_muted;
                 let mut mic_pct = self.hs_snap.capture_vol_pct as f32;
                 ui.horizontal(|ui| {
-                    let big = if !has_mic {
-                        "--".to_string()
-                    } else if mic_muted {
-                        "MUTED".to_string()
+                    if !has_mic || mic_muted {
+                        let big = if !has_mic { "--" } else { "MUTED" };
+                        ui.label(txt_semi(big, 19.0, INK_DIM));
                     } else {
-                        format!("{}%", self.hs_snap.capture_vol_pct)
-                    };
-                    ui.label(txt_semi(big, 19.0, if mic_muted || !has_mic { INK_DIM } else { INK_PURE }));
+                        let mut m_chip = self.hs_snap.capture_vol_pct;
+                        if crate::app::editable_num_chip_u8(
+                            ui,
+                            "eng_mic_vol_chip",
+                            &mut m_chip,
+                            0,
+                            100,
+                            "%",
+                            54.0,
+                            23.0,
+                            has_mic,
+                        ) {
+                            self.hs_snap.capture_vol_pct = m_chip;
+                            self.send_hs(HeadsetCommand::SetCaptureVolume(m_chip as f32 / 100.0));
+                        }
+                    }
                     ui.add_space(6.0);
                     ui.label(txt_reg(format!("{:+.1} dB", self.hs_snap.capture_vol_db), 10.4, INK_MID));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5618,12 +5725,30 @@ fn draw_mixer_row(
         );
     }
 
-    // Column 4: Right-aligned percentage (optically centered at cy)
-    let pct_font = font_semi(11.4);
-    let pct_col = if muted || !enabled { INK_DIM } else { INK_HIGH };
-    let pg = p.layout_no_wrap(format!("{vol_pct}%"), pct_font.clone(), pct_col);
-    let p_off = crate::app::optical_text_offset_y(p, &pct_font);
-    p.galley(pos2(cols.pct_x1 - pg.size().x, cy - p_off), pg, pct_col);
+    // Column 4: Clickable editable percentage chip (aligned right at cols.pct_x1, centered at cy)
+    let pct_r = Rect::from_min_max(pos2(cols.pct_x1 - 44.0, cy - 10.0), pos2(cols.pct_x1, cy + 10.0));
+    let mut chip_vol = vol_pct;
+    {
+        let mut pct_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("mix_pct", &id_salt))
+                .max_rect(pct_r)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        if crate::app::editable_num_chip_u8(
+            &mut pct_ui,
+            "val",
+            &mut chip_vol,
+            0,
+            100,
+            "%",
+            44.0,
+            20.0,
+            enabled && !muted,
+        ) {
+            new_vol = Some(chip_vol);
+        }
+    }
 
     // Column 5: Fixed 84x28 sleek icon-pill Mute / Unmute button (`new_child` preserves parent cursor!)
     let btn_r = Rect::from_min_max(pos2(cols.btn_x0, cy - 14.0), pos2(cols.btn_x1, cy + 14.0));
@@ -5788,7 +5913,11 @@ fn channel_action_pill_tone(
                 p.line_segment([pos2(ic.x + 2.4, ic.y + 2.6), pos2(ic.x + 3.4, ic.y + 0.5)], Stroke::new(1.1_f32, fg));
                 p.line_segment([pos2(ic.x, ic.y + 2.6), pos2(ic.x, ic.y + 4.4)], Stroke::new(1.1_f32, fg));
                 if icon == ChannelPillIcon::MicMuted {
-                    p.line_segment([pos2(ic.x - 4.4, ic.y + 3.8), pos2(ic.x + 4.4, ic.y - 4.0)], Stroke::new(1.25_f32, fg));
+                    // Option C · Top-left -> bottom-right cutout diagonal slash matching HUD & Overlay
+                    let p0 = pos2(ic.x - 4.4, ic.y - 4.2);
+                    let p1 = pos2(ic.x + 4.4, ic.y + 4.0);
+                    p.line_segment([p0, p1], Stroke::new(2.7_f32, bg));
+                    p.line_segment([p0, p1], Stroke::new(1.3_f32, fg));
                 }
             }
             ChannelPillIcon::Reset => {
@@ -6235,67 +6364,21 @@ fn fx_bento_tile(
                     .ctx()
                     .animate_bool_responsive(hov_id, enabled && (resp.hovered() || resp.dragged()));
 
-                let bp = ui.painter();
-                let cy = bar.center().y;
                 let rail_l = bar.left() + 6.5;
                 let rail_r = (bar.right() - 6.5).max(rail_l + 8.0);
-                let track = Rect::from_min_max(pos2(rail_l, cy - 3.0), pos2(rail_r, cy + 3.0));
-                bp.rect_filled(track, CornerRadius::same(3), Color32::from_rgb(23, 24, 32));
-                bp.rect_stroke(
-                    track,
-                    CornerRadius::same(3),
-                    Stroke::new(0.9_f32, Color32::from_white_alpha(15)),
-                    StrokeKind::Inside,
-                );
-
-                // 50% center detent tick
-                let mid_x = track.center().x;
-                bp.line_segment(
-                    [pos2(mid_x, track.top() - 2.5), pos2(mid_x, track.bottom() + 2.5)],
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(46)),
-                );
-
-                // Smooth horizontal gradient fill
-                let thumb_x = rail_l + (rail_r - rail_l) * disp_frac;
-                if thumb_x > rail_l + 1.0 {
-                    let fill_r = Rect::from_min_max(track.min, pos2(thumb_x, track.max.y));
-                    let (c_left, c_right) = if *on {
-                        (Color32::from_rgba_unmultiplied(245, 245, 247, 102), INK_PURE)
-                    } else {
-                        (
-                            Color32::from_white_alpha(26),
-                            Color32::from_white_alpha(58),
-                        )
-                    };
-                    let mut mesh = egui::Mesh::default();
-                    let v0 = mesh.vertices.len() as u32;
-                    mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.left_top(), uv: egui::epaint::WHITE_UV, color: c_left });
-                    mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.right_top(), uv: egui::epaint::WHITE_UV, color: c_right });
-                    mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.right_bottom(), uv: egui::epaint::WHITE_UV, color: c_right });
-                    mesh.vertices.push(egui::epaint::Vertex { pos: fill_r.left_bottom(), uv: egui::epaint::WHITE_UV, color: c_left });
-                    mesh.add_triangle(v0, v0 + 1, v0 + 2);
-                    mesh.add_triangle(v0, v0 + 2, v0 + 3);
-                    bp.add(egui::Shape::mesh(mesh));
-                }
-
-                // Machined rounded-square thumb with subtle shadow & hover scale
-                let thumb_sz = 12.6 + hov_t * 2.0;
-                let thumb_r = Rect::from_center_size(pos2(thumb_x, cy), vec2(thumb_sz, thumb_sz));
-                bp.rect_filled(
-                    thumb_r.translate(vec2(0.0, 1.5)),
-                    CornerRadius::same(4),
-                    Color32::from_black_alpha(150),
-                );
-                bp.rect_filled(
-                    thumb_r,
-                    CornerRadius::same(4),
-                    if *on { INK_PURE } else { Color32::from_rgb(86, 88, 98) },
-                );
-                bp.rect_stroke(
-                    thumb_r,
-                    CornerRadius::same(4),
-                    Stroke::new(1.4_f32, Color32::from_rgb(11, 12, 16)),
-                    StrokeKind::Inside,
+                crate::app::paint_detent_rail_mode(
+                    ui.painter(),
+                    rail_l,
+                    rail_r,
+                    bar.center().y,
+                    3.0,
+                    12.6,
+                    disp_frac,
+                    Some(0.5),
+                    false,
+                    *on,
+                    hov_t,
+                    false,
                 );
 
                 // --- Permanent clickable % input chip ---
@@ -6310,28 +6393,39 @@ fn fx_bento_tile(
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
                     }
                     let cp = ui.painter();
-                    let bg = if chip_resp.hovered() {
-                        Color32::from_white_alpha(26)
+                    let hovered = enabled && chip_resp.hovered();
+                    if hovered {
+                        cp.rect_filled(
+                            chip_r,
+                            CornerRadius {
+                                nw: 4,
+                                ne: 4,
+                                sw: 0,
+                                se: 0,
+                            },
+                            Color32::from_white_alpha(14),
+                        );
+                    }
+                    let ul_col = if hovered {
+                        Color32::from_white_alpha(145)
                     } else if *on {
-                        Color32::from_white_alpha(24)
+                        Color32::from_white_alpha(38)
                     } else {
-                        Color32::from_white_alpha(13)
+                        Color32::from_white_alpha(14)
                     };
-                    let bd = if chip_resp.hovered() {
-                        BORDER_STRONG
-                    } else if *on {
-                        BORDER_SUB
-                    } else {
-                        BORDER_HAIR
-                    };
-                    cp.rect_filled(chip_r, CornerRadius::same(5), bg);
-                    cp.rect_stroke(chip_r, CornerRadius::same(5), Stroke::new(0.9_f32, bd), StrokeKind::Inside);
+                    cp.line_segment(
+                        [
+                            pos2(chip_r.left() + 3.0, chip_r.bottom() - 1.0),
+                            pos2(chip_r.right() - 3.0, chip_r.bottom() - 1.0),
+                        ],
+                        Stroke::new(if hovered { 1.4_f32 } else { 1.0_f32 }, ul_col),
+                    );
                     cp.text(
-                        chip_r.center(),
+                        chip_r.center() - vec2(0.0, 0.5),
                         Align2::CENTER_CENTER,
                         format!("{val}%"),
                         font_semi(10.5),
-                        if *on || chip_resp.hovered() { INK_PURE } else { INK_DIM },
+                        if *on || hovered { INK_PURE } else { INK_DIM },
                     );
                     if enabled && chip_resp.clicked() {
                         ui.ctx().data_mut(|d| {
@@ -6348,18 +6442,30 @@ fn fx_bento_tile(
                         .ctx()
                         .data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
 
-                    ui.painter().rect_filled(chip_r, CornerRadius::same(5), Color32::from_rgb(8, 8, 11));
-                    ui.painter().rect_stroke(
+                    ui.painter().rect_filled(
                         chip_r,
-                        CornerRadius::same(5),
-                        Stroke::new(1.0_f32, BORDER_STRONG),
-                        StrokeKind::Inside,
+                        CornerRadius {
+                            nw: 4,
+                            ne: 4,
+                            sw: 0,
+                            se: 0,
+                        },
+                        Color32::from_white_alpha(20),
+                    );
+                    ui.painter().line_segment(
+                        [
+                            pos2(chip_r.left() + 2.0, chip_r.bottom() - 1.0),
+                            pos2(chip_r.right() - 2.0, chip_r.bottom() - 1.0),
+                        ],
+                        Stroke::new(1.8_f32, INK_PURE),
                     );
 
                     let mut commit = false;
                     let mut cancel = false;
                     let inner_r = chip_r.shrink2(vec2(3.0, 1.5));
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_r), |ui| {
+                        ui.visuals_mut().selection.bg_fill = Color32::from_rgb(76, 80, 94);
+                        ui.visuals_mut().selection.stroke = Stroke::new(1.0_f32, INK_PURE);
                         let te_id = ui.id().with(("fx_pct_te", title));
                         let out = egui::TextEdit::singleline(&mut buf)
                             .id(te_id)
@@ -6480,53 +6586,32 @@ fn draw_bipolar_slider_height(
 
     let t_val = ((*val - min) / (max - min)).clamp(0.0, 1.0);
     let t_zero = ((zero - min) / (max - min)).clamp(0.0, 1.0);
-    let x_val = track_l + t_val * track_w;
-    let x_zero = track_l + t_zero * track_w;
-
-    let p = ui.painter();
-    let track = Rect::from_min_max(pos2(track_l, cy - 2.2), pos2(track_r, cy + 2.2));
-    p.rect_filled(track, CornerRadius::same(2), BG_TRACK);
-    p.rect_stroke(track, CornerRadius::same(2), Stroke::new(0.8_f32, BORDER_HAIR), StrokeKind::Inside);
-
-    // Subtle quarter tick marks & crisp 0-center reference tick
-    for frac in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
-        let tx = track_l + frac * track_w;
-        p.line_segment(
-            [pos2(tx, cy - 4.0), pos2(tx, cy + 4.0)],
-            Stroke::new(0.8_f32, BORDER_HAIR),
-        );
-    }
-    p.line_segment(
-        [pos2(x_zero, cy - 6.0), pos2(x_zero, cy + 6.0)],
-        Stroke::new(1.2_f32, BORDER_STRONG),
-    );
-
-    // Active fill stretching from center zero to thumb
-    let fl = x_val.min(x_zero);
-    let fr = x_val.max(x_zero);
-    if fr - fl > 0.5 {
-        let fill_r = Rect::from_min_max(pos2(fl, cy - 2.2), pos2(fr, cy + 2.2));
-        p.rect_filled(
-            fill_r,
-            CornerRadius::same(2),
-            if enabled { INK_PURE } else { INK_DIM },
-        );
-    }
-
-    // Crisp thumb with hover halo
-    let thumb_r = if resp.dragged() {
-        6.4
-    } else if resp.hovered() && enabled {
-        5.8
+    let anim_id = ui.id().with(("bip_anim", id_salt));
+    let hov_id = ui.id().with(("bip_hov", id_salt));
+    let disp_t = if resp.dragged() {
+        let _ = ui.ctx().animate_value_with_time(anim_id, t_val, 0.0);
+        t_val
     } else {
-        5.0
+        ui.ctx().animate_value_with_time(anim_id, t_val, 0.085)
     };
-    if enabled && (resp.hovered() || resp.dragged()) {
-        p.circle_filled(pos2(x_val, cy), thumb_r + 3.5, Color32::from_white_alpha(24));
-    }
-    p.circle_filled(pos2(x_val, cy), thumb_r, if enabled { INK_PURE } else { INK_DIM });
-    p.circle_stroke(pos2(x_val, cy), thumb_r, Stroke::new(1.2_f32, BG_VOID));
-    let _ = id_salt;
+    let hov_t = ui
+        .ctx()
+        .animate_bool_responsive(hov_id, enabled && (resp.hovered() || resp.dragged()));
+
+    crate::app::paint_detent_rail_mode(
+        ui.painter(),
+        track_l,
+        track_r,
+        cy,
+        3.0,
+        12.6,
+        disp_t,
+        Some(t_zero),
+        true,
+        enabled,
+        hov_t,
+        false,
+    );
     resp
 }
 

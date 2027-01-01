@@ -12,7 +12,8 @@ use crate::audio_dsp::{
 };
 use crate::tray::{is_own_window_visible, RobxTrayView, TrayHandle};
 use crate::worker::{load_headset_settings, save_headset_settings};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -204,6 +205,10 @@ pub enum HeadsetCommand {
     SetSurroundMode(crate::audio_dsp::SurroundMode),
     CycleSurroundMode,
     ToggleCaptureMute,
+    HotkeyPressed {
+        key: &'static str,
+        notify: bool,
+    },
     ResetAllAppVolumes,
     SetPerDeviceProfilesEnabled(bool),
     SetAutoSwitchNewOutput(bool),
@@ -213,10 +218,12 @@ pub enum HeadsetCommand {
         binding: crate::audio_dsp::HotkeyBinding,
     },
     ResetHotkeyBindings,
+    SetOverlaySettings(crate::audio_dsp::OverlaySettings),
     ExportProfilesJson,
     ImportProfilesJson,
     SetDspEngine(DspEngineMode),
     SelectRenderDevice(Option<String>),
+    SelectCaptureDevice(Option<String>),
     SelectEqProfileByName(String),
     SetCaptureVolume(f32),
     SetCaptureMute(bool),
@@ -328,26 +335,230 @@ fn play_wav_fallback(wav: &'static [u8]) {
     }
 }
 
-/// Dedicated one-shot WASAPI shared-mode SFX player targeting the exact active `render_guid`.
-/// Eliminates `winmm.dll` `PlaySoundW` silence/caching bugs immediately after switching outputs
-/// while preempting previous ticks cleanly during rapid slider drags.
+enum CueBytes {
+    Static(&'static [u8]),
+    #[cfg(test)]
+    Owned(Vec<u8>),
+}
+
+impl CueBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            CueBytes::Static(s) => s,
+            #[cfg(test)]
+            CueBytes::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+struct CueVoice {
+    src_sr: u32,
+    src_ch: usize,
+    frame_bytes: usize,
+    total_src_frames: usize,
+    pcm: CueBytes,
+    lead_frames: usize,
+    src_pos: f64,
+    fade_in_pos: usize,
+    fade_in_len: usize,
+    fade_out_pos: Option<usize>,
+    fade_out_len: usize,
+}
+
+impl CueVoice {
+    fn rd_lr(&self, idx: usize) -> (f32, f32) {
+        let bytes = self.pcm.as_slice();
+        let fi = idx.min(self.total_src_frames.saturating_sub(1));
+        let off = fi * self.frame_bytes;
+        let l = i16::from_le_bytes([bytes[off], bytes[off + 1]]) as f32 / 32768.0;
+        let r = if self.src_ch >= 2 {
+            i16::from_le_bytes([bytes[off + 2], bytes[off + 3]]) as f32 / 32768.0
+        } else {
+            l
+        };
+        (l, r)
+    }
+
+    fn trigger_fade_out(&mut self, fade_frames: usize) {
+        if self.fade_out_pos.is_none() {
+            self.fade_out_pos = Some(0);
+            self.fade_out_len = fade_frames.max(16);
+        }
+    }
+
+    fn next_frame(&mut self, dst_sr: u32) -> Option<(f32, f32)> {
+        if self.lead_frames > 0 {
+            self.lead_frames -= 1;
+            if let Some(ref mut fp) = self.fade_out_pos {
+                *fp += 1;
+                if *fp >= self.fade_out_len {
+                    return None;
+                }
+            }
+            return Some((0.0, 0.0));
+        }
+
+        let idx0 = self.src_pos.floor() as usize;
+        if idx0 >= self.total_src_frames {
+            return None;
+        }
+        let frac = (self.src_pos - idx0 as f64) as f32;
+        let (l0, r0) = self.rd_lr(idx0);
+        let (l1, r1) = self.rd_lr(idx0 + 1);
+        let mut l = l0 + (l1 - l0) * frac;
+        let mut r = r0 + (r1 - r0) * frac;
+        self.src_pos += self.src_sr as f64 / dst_sr.max(8_000) as f64;
+
+        let mut gain = 1.0_f32;
+        if self.fade_in_pos < self.fade_in_len {
+            let u = self.fade_in_pos as f32 / self.fade_in_len as f32;
+            gain *= 0.5 - 0.5 * (std::f32::consts::PI * u).cos();
+            self.fade_in_pos += 1;
+        }
+        if let Some(ref mut fp) = self.fade_out_pos {
+            let u = (*fp as f32 / self.fade_out_len as f32).clamp(0.0, 1.0);
+            gain *= 0.5 + 0.5 * (std::f32::consts::PI * u).cos();
+            *fp += 1;
+            l *= gain;
+            r *= gain;
+            if *fp >= self.fade_out_len {
+                return None;
+            }
+            return Some((l, r));
+        }
+        Some((l * gain, r * gain))
+    }
+}
+
+/// Smooth soft-knee ceiling preventing digital clipping when rapid cues crossfade.
+#[inline]
+fn soft_limit_cue(x: f32) -> f32 {
+    const KNEE: f32 = 0.85;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let excess = ax - KNEE;
+        let limited = KNEE + 0.13 * (1.0 - (-excess / 0.13).exp());
+        limited.copysign(x).clamp(-0.98, 0.98)
+    }
+}
+
+struct CueMixer {
+    voices: Vec<CueVoice>,
+}
+
+impl CueMixer {
+    fn new() -> Self {
+        Self {
+            voices: Vec::with_capacity(4),
+        }
+    }
+
+    fn has_active(&self) -> bool {
+        !self.voices.is_empty()
+    }
+
+    fn fade_out_all(&mut self, dst_sr: u32, fade_ms: u32) {
+        let ff = (dst_sr as usize * fade_ms as usize) / 1000;
+        for v in &mut self.voices {
+            v.trigger_fade_out(ff);
+        }
+    }
+
+    fn enqueue(&mut self, wav: CueBytes, dst_sr: u32, lead_ms: u32, is_crossfade: bool) -> bool {
+        let Some((src_sr, src_ch, pcm_slice)) = core_audio::parse_pcm16_wav(wav.as_slice()) else {
+            return false;
+        };
+        let src_ch = src_ch as usize;
+        let frame_bytes = src_ch * 2;
+        let total_src_frames = pcm_slice.len() / frame_bytes;
+        if total_src_frames == 0 {
+            return false;
+        }
+        // Locate PCM data offset once so `CueVoice` stays completely lifetime-free and zero-copy.
+        let base_ptr = wav.as_slice().as_ptr() as usize;
+        let pcm_off = pcm_slice.as_ptr() as usize - base_ptr;
+        let pcm_len = pcm_slice.len();
+        let data_bytes = match wav {
+            CueBytes::Static(s) => CueBytes::Static(&s[pcm_off..pcm_off + pcm_len]),
+            #[cfg(test)]
+            CueBytes::Owned(v) => CueBytes::Owned(v[pcm_off..pcm_off + pcm_len].to_vec()),
+        };
+
+        // Smoothly crossfade out any currently playing voice (18 ms raised-cosine -> zero pop/buzz)
+        let fade_out_frames = (dst_sr as usize * 18) / 1000;
+        for v in &mut self.voices {
+            v.trigger_fade_out(fade_out_frames);
+        }
+        // Bound max simultaneous fading voices during extreme rapid scrolling
+        while self.voices.len() >= 4 {
+            self.voices.remove(0);
+        }
+        let fade_in_frames = if is_crossfade {
+            (dst_sr as usize * 4) / 1000
+        } else {
+            (dst_sr as usize * 2) / 1000
+        };
+        let lead_frames = if is_crossfade {
+            0
+        } else {
+            (dst_sr as usize * lead_ms as usize) / 1000
+        };
+        self.voices.push(CueVoice {
+            src_sr,
+            src_ch,
+            frame_bytes,
+            total_src_frames,
+            pcm: data_bytes,
+            lead_frames,
+            src_pos: 0.0,
+            fade_in_pos: 0,
+            fade_in_len: fade_in_frames.max(16),
+            fade_out_pos: None,
+            fade_out_len: fade_out_frames.max(16),
+        });
+        true
+    }
+
+    fn next_frame(&mut self, dst_sr: u32) -> (f32, f32) {
+        let mut l = 0.0_f32;
+        let mut r = 0.0_f32;
+        let mut i = 0;
+        while i < self.voices.len() {
+            if let Some((vl, vr)) = self.voices[i].next_frame(dst_sr) {
+                l += vl;
+                r += vr;
+                i += 1;
+            } else {
+                self.voices.remove(i);
+            }
+        }
+        (soft_limit_cue(l), soft_limit_cue(r))
+    }
+}
+
+struct SfxPlayJob {
+    render_id: Option<String>,
+    wav: &'static [u8],
+    is_long_cue: bool,
+}
+
+/// Persistent shared-mode WASAPI SFX & 7.1 cue mixer targeting the exact active `render_guid`.
+/// Eliminates crackling/buzzing on rapid volume ticks or rapid L/R speaker switching by keeping
+/// a single stream warm (auto-closing after 2 s of silence) and raised-cosine crossfading voices
+/// over 18 ms instead of tearing down `IAudioClient` mid-waveform.
 struct SfxPlayer {
-    state: Arc<(Mutex<Option<(u64, Option<String>, &'static [u8], bool)>>, Condvar)>,
-    gen: Arc<AtomicU64>,
+    state: Arc<(Mutex<VecDeque<SfxPlayJob>>, Condvar)>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SfxPlayer {
     fn new() -> Self {
-        let state = Arc::new((
-            Mutex::new(None::<(u64, Option<String>, &'static [u8], bool)>),
-            Condvar::new(),
-        ));
-        let gen = Arc::new(AtomicU64::new(0));
+        let state = Arc::new((Mutex::new(VecDeque::<SfxPlayJob>::new()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let st_bg = Arc::clone(&state);
-        let gen_bg = Arc::clone(&gen);
         let stop_bg = Arc::clone(&stop);
 
         let handle = std::thread::Builder::new()
@@ -355,68 +566,115 @@ impl SfxPlayer {
             .spawn(move || {
                 let _com = core_audio::ComGuard::init();
                 let (lock, cv) = &*st_bg;
+                let mut stream: Option<(Option<String>, core_audio::PersistentSfxStream)> = None;
+                let mut mixer = CueMixer::new();
+                let mut silent_since: Option<Instant> = None;
+
+                let drain_jobs = |lock: &Mutex<VecDeque<SfxPlayJob>>| -> Vec<SfxPlayJob> {
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.drain(..).collect()
+                };
+
                 while !stop_bg.load(Ordering::Acquire) {
-                    let job = {
+                    let jobs = {
                         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while g.is_none() && !stop_bg.load(Ordering::Acquire) {
+                        if g.is_empty() && stream.is_none() && !stop_bg.load(Ordering::Acquire) {
                             g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        } else if g.is_empty() && stream.is_some() && !stop_bg.load(Ordering::Acquire) {
+                            let (g2, _) = cv
+                                .wait_timeout(g, Duration::from_millis(4))
+                                .unwrap_or_else(|e| e.into_inner());
+                            g = g2;
                         }
-                        g.take()
+                        g.drain(..).collect::<Vec<_>>()
                     };
-                    let Some((my_gen, render_id, wav, is_long_cue)) = job else {
-                        continue;
-                    };
-                    if stop_bg.load(Ordering::Acquire) || gen_bg.load(Ordering::Acquire) != my_gen {
-                        continue;
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
                     }
-                    let mut ok = core_audio::play_wav_on_endpoint(
-                        render_id.as_deref(),
-                        wav,
-                        &gen_bg,
-                        my_gen,
-                        is_long_cue,
-                    );
-                    // Right after IPolicyConfig::SetDefaultEndpoint, endpoints can transiently report
-                    // AUDCLNT_E_DEVICE_INVALIDATED while the audio engine switches graphs; retry once.
-                    if !ok
-                        && !stop_bg.load(Ordering::Acquire)
-                        && gen_bg.load(Ordering::Acquire) == my_gen
-                    {
-                        std::thread::sleep(Duration::from_millis(80));
-                        if gen_bg.load(Ordering::Acquire) == my_gen {
-                            ok = core_audio::play_wav_on_endpoint(
-                                render_id.as_deref(),
-                                wav,
-                                &gen_bg,
-                                my_gen,
-                                is_long_cue,
-                            );
+
+                    // Coalesce burst arrivals down to the newest cue (except keep the last endpoint)
+                    let pending = jobs.into_iter().last();
+                    if let Some(job) = pending {
+                        let need_reopen = match &stream {
+                            Some((cur_id, _)) => cur_id.as_deref() != job.render_id.as_deref(),
+                            None => true,
+                        };
+                        if need_reopen {
+                            // Gracefully fade out & close the previous endpoint stream before switching
+                            if let Some((_, mut old_s)) = stream.take() {
+                                if mixer.has_active() {
+                                    mixer.fade_out_all(old_s.dst_sr, 12);
+                                    let _ = old_s.flush_frames(&mut mixer, 18);
+                                }
+                                old_s.stop();
+                                mixer = CueMixer::new();
+                            }
+                            let mut opened = core_audio::PersistentSfxStream::open(job.render_id.as_deref());
+                            if opened.is_none() && !stop_bg.load(Ordering::Acquire) {
+                                std::thread::sleep(Duration::from_millis(80));
+                                opened = core_audio::PersistentSfxStream::open(job.render_id.as_deref());
+                            }
+                            if let Some(s) = opened {
+                                let lead_ms = if job.is_long_cue { 12 } else { 30 };
+                                let _ = mixer.enqueue(CueBytes::Static(job.wav), s.dst_sr, lead_ms, false);
+                                silent_since = None;
+                                stream = Some((job.render_id, s));
+                            } else if drain_jobs(lock).is_empty() {
+                                play_wav_fallback(job.wav);
+                            }
+                        } else if let Some((_, ref s)) = stream {
+                            let is_xfade = mixer.has_active();
+                            let lead_ms = if job.is_long_cue { 12 } else { 30 };
+                            let _ = mixer.enqueue(CueBytes::Static(job.wav), s.dst_sr, lead_ms, is_xfade);
+                            silent_since = None;
                         }
                     }
-                    if !ok
-                        && !stop_bg.load(Ordering::Acquire)
-                        && gen_bg.load(Ordering::Acquire) == my_gen
-                    {
-                        play_wav_fallback(wav);
+
+                    // Pump the warm persistent WASAPI render stream
+                    let mut drop_stream = false;
+                    if let Some((_, ref mut s)) = stream {
+                        if !s.pump(&mut mixer) {
+                            drop_stream = true;
+                        } else if mixer.has_active() {
+                            silent_since = None;
+                        } else {
+                            let since = *silent_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_secs(2) && s.is_drained() {
+                                drop_stream = true;
+                            }
+                        }
                     }
+                    if drop_stream {
+                        if let Some((_, old_s)) = stream.take() {
+                            old_s.stop();
+                        }
+                        mixer = CueMixer::new();
+                        silent_since = None;
+                    }
+                }
+
+                if let Some((_, old_s)) = stream.take() {
+                    old_s.stop();
                 }
             })
             .ok();
 
         Self {
             state,
-            gen,
             stop,
             handle,
         }
     }
 
     fn play(&self, render_id: Option<String>, wav: &'static [u8], is_long_cue: bool) {
-        let next_gen = self.gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let (lock, cv) = &*self.state;
         {
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *g = Some((next_gen, render_id, wav, is_long_cue));
+            g.push_back(SfxPlayJob {
+                render_id,
+                wav,
+                is_long_cue,
+            });
         }
         cv.notify_one();
     }
@@ -425,7 +683,6 @@ impl SfxPlayer {
 impl Drop for SfxPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.gen.fetch_add(1, Ordering::AcqRel);
         self.state.1.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -480,6 +737,7 @@ struct HeadsetWorker {
     tray: TrayHandle,
     snap: HeadsetSnapshot,
     sidetone: sidetone::SidetoneBridge,
+    mic_meter: sidetone::MicMeterTap,
     sfx_player: SfxPlayer,
     last_full_poll: Option<Instant>,
     last_meter_poll: Option<Instant>,
@@ -500,6 +758,7 @@ struct HeadsetWorker {
 impl HeadsetWorker {
     fn new(ctx: eframe::egui::Context, evt_tx: Sender<HeadsetEvent>, tray: TrayHandle) -> Self {
         let settings = load_headset_settings();
+        crate::overlay::set_settings(settings.overlay);
         Self {
             ctx,
             evt_tx,
@@ -509,6 +768,7 @@ impl HeadsetWorker {
                 ..Default::default()
             },
             sidetone: sidetone::SidetoneBridge::new(),
+            mic_meter: sidetone::MicMeterTap::new(),
             sfx_player: SfxPlayer::new(),
             last_full_poll: None,
             last_meter_poll: None,
@@ -611,6 +871,16 @@ impl HeadsetWorker {
 
     fn emit_snapshot(&self) {
         self.sync_tray();
+        crate::overlay::update_dsp_telemetry(
+            self.snap.render_vol_pct,
+            self.snap.render_muted,
+            self.snap.sidetone_active,
+            self.snap.settings.mic_enc_enabled,
+            self.snap.settings.surround_mode,
+            self.snap.eq_apo.ready_for_render() && self.snap.settings.master_enabled,
+            self.snap.settings.eq_gains_db,
+            self.snap.settings.eq_enabled,
+        );
         self.emit_ui_snapshot();
     }
 
@@ -651,9 +921,9 @@ impl HeadsetWorker {
         }
 
         loop {
-            let meters_on = HEADSET_METERS_ACTIVE.load(Ordering::Relaxed)
-                && self.snap.robx_has_output
-                && is_own_window_visible();
+            let ov_vis = crate::overlay::is_visible();
+            let ui_meters_on = HEADSET_METERS_ACTIVE.load(Ordering::Relaxed) && is_own_window_visible();
+            let meters_on = (ui_meters_on || ov_vis) && self.snap.robx_has_output;
             let wait = if meters_on {
                 Duration::from_millis(16)
             } else {
@@ -739,16 +1009,35 @@ impl HeadsetWorker {
                 && self.last_meter_poll.is_none_or(|t| t.elapsed() >= Duration::from_millis(16))
             {
                 self.last_meter_poll = Some(Instant::now());
-                let (out_p, mic_p) = core_audio::read_peaks(
+                // Keep a lightweight silent capture stream open ONLY while FirmX or Mic overlay is visible
+                // and Sidetone is off so Windows updates live mic peak without Sound Panel open.
+                let need_mic_tap = !self.sidetone.is_running()
+                    && (ui_meters_on || crate::overlay::is_mic_visible());
+                if need_mic_tap {
+                    if let Some(cid) = self.snap.capture_guid.as_deref() {
+                        self.mic_meter.ensure_running(cid);
+                    } else {
+                        self.mic_meter.stop();
+                    }
+                } else {
+                    self.mic_meter.stop();
+                }
+                let (out_p, core_mic_p) = core_audio::read_peaks(
                     self.snap.render_guid.as_deref(),
                     self.snap.capture_guid.as_deref(),
                 );
+                let mic_p = if self.sidetone.is_running() {
+                    core_mic_p
+                } else {
+                    core_mic_p.max(self.mic_meter.peak())
+                };
                 let mut changed = (out_p - self.snap.output_peak).abs() > 0.0015
                     || (mic_p - self.snap.mic_peak).abs() > 0.0015
                     || (out_p == 0.0 && self.snap.output_peak > 0.0)
                     || (mic_p == 0.0 && self.snap.mic_peak > 0.0);
                 self.snap.output_peak = out_p;
                 self.snap.mic_peak = mic_p;
+                self.tray.set_robx_output_peak(if self.snap.render_muted { 0.0 } else { out_p });
 
                 if APP_MIXER_ACTIVE.load(Ordering::Relaxed) && !self.snap.app_sessions.is_empty() {
                     if let Some(rid) = self.snap.render_guid.as_deref() {
@@ -811,12 +1100,20 @@ impl HeadsetWorker {
                     self.snap.spectrum_bins = [0.0; 10];
                     changed = true;
                 }
-                if changed {
+                crate::overlay::update_audio_telemetry(
+                    if self.snap.render_muted { 0.0 } else { out_p },
+                    if self.snap.render_muted { [0.0; 10] } else { self.snap.spectrum_bins },
+                    if self.snap.capture_muted { 0.0 } else { mic_p },
+                );
+                if changed && ui_meters_on {
                     self.emit_ui_snapshot();
                 }
             }
 
             // Fast Win11 external volume overlay / media-key watcher (works even when minimized to tray)
+            if !meters_on {
+                self.mic_meter.stop();
+            }
             if self.snap.robx_has_output
                 && self
                     .last_vol_watch_poll
@@ -824,6 +1121,10 @@ impl HeadsetWorker {
             {
                 self.last_vol_watch_poll = Some(Instant::now());
                 if let Some(rid) = self.snap.render_guid.clone() {
+                    if !meters_on {
+                        let (out_p, _) = core_audio::read_peaks(Some(rid.as_str()), None);
+                        self.tray.set_robx_output_peak(if self.snap.render_muted { 0.0 } else { out_p });
+                    }
                     if let Some((pct, db, muted)) = core_audio::read_endpoint_vol_quick(&rid) {
                         let vol_changed = self.check_external_render_volume_sfx(&rid, pct);
                         if vol_changed || muted != self.snap.render_muted {
@@ -858,6 +1159,27 @@ impl HeadsetWorker {
                         self.sfx_player
                             .play(Some(render_id.to_string()), volume_sfx_wav(kind), false);
                         self.last_ext_vol_sfx_at = Some(Instant::now());
+                        if self.snap.settings.overlay.enabled && self.snap.settings.overlay.show_volume {
+                            let label = if self.snap.render_name.is_empty() {
+                                "Output Volume".to_string()
+                            } else {
+                                crate::app::friendly_output_device_name(&self.snap.render_name, None)
+                            };
+                            crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                                title: "Output Volume".to_string(),
+                                subtitle: label,
+                                badge: format!("{new_pct}%"),
+                                progress: Some(new_pct as f32 / 100.0),
+                                icon: if new_pct == 0 {
+                                    crate::overlay::OverlayIcon::SpeakerMuted
+                                } else {
+                                    crate::overlay::OverlayIcon::Speaker
+                                },
+                                dot_color: None,
+                                alert: false,
+                                settings: self.snap.settings.overlay,
+                            });
+                        }
                     }
                     true
                 } else {
@@ -1253,8 +1575,21 @@ impl HeadsetWorker {
             }
             HeadsetCommand::SetRenderVolume(v) => self.apply_render_volume(v),
             HeadsetCommand::AdjustRenderVolume(delta_pct) => {
-                let next = (self.snap.render_vol_pct as i16 + delta_pct as i16).clamp(0, 100) as u8;
+                let prev = self.snap.render_vol_pct;
+                let next = (prev as i16 + delta_pct as i16).clamp(0, 100) as u8;
                 self.apply_render_volume(next as f32 / 100.0);
+                let kind = if next == 0 {
+                    VolumeSfxKind::FloorZero
+                } else if next == 100 {
+                    VolumeSfxKind::CeilingMax
+                } else if delta_pct >= 0 {
+                    VolumeSfxKind::StepUp
+                } else {
+                    VolumeSfxKind::StepDown
+                };
+                if let Some(rid) = self.snap.render_guid.clone() {
+                    self.sfx_player.play(Some(rid), volume_sfx_wav(kind), false);
+                }
             }
             HeadsetCommand::SetRenderMute(mute) => {
                 if let Some(id) = self.snap.render_guid.clone() {
@@ -1303,17 +1638,293 @@ impl HeadsetWorker {
                     .unwrap_or(0);
                 let next_mode = modes[(cur + 1) % modes.len()];
                 self.handle_command(HeadsetCommand::SetSurroundMode(next_mode));
-                self.tray
-                    .notify_info("Rob3D Mode", format!("Switched to {}", next_mode.short_label()));
+                self.tray.notify_with_icon(
+                    "Rob3D Mode",
+                    format!("Switched to {}", next_mode.short_label()),
+                    false,
+                    crate::tray::NotifIcon::Rob3D,
+                );
             }
             HeadsetCommand::ToggleCaptureMute => {
                 let next = !self.snap.capture_muted;
                 self.handle_command(HeadsetCommand::SetCaptureMute(next));
-                self.tray.notify_info(
+                self.tray.notify_with_icon(
                     "Microphone",
                     if next { "Microphone muted" } else { "Microphone unmuted" },
+                    next,
+                    if next {
+                        crate::tray::NotifIcon::MicMuted
+                    } else {
+                        crate::tray::NotifIcon::MicOn
+                    },
                 );
             }
+            HeadsetCommand::HotkeyPressed { key, notify } => match key {
+                "toggle_master" => {
+                    self.handle_command(HeadsetCommand::ToggleMasterEnabled);
+                    let on = self.snap.settings.master_enabled;
+                    if self.snap.settings.overlay.enabled && self.snap.settings.overlay.show_toggles {
+                        crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                            title: "RobX Audio".to_string(),
+                            subtitle: if on { "Enabled".to_string() } else { "Disabled".to_string() },
+                            badge: if on { "ON".to_string() } else { "OFF".to_string() },
+                            progress: None,
+                            icon: crate::overlay::OverlayIcon::Rob3D,
+                            dot_color: None,
+                            alert: !on,
+                            settings: self.snap.settings.overlay,
+                        });
+                    }
+                    if notify {
+                        self.tray.notify_with_icon(
+                            "RobX Audio",
+                            if on { "RobX Enabled" } else { "RobX Disabled" },
+                            !on,
+                            crate::tray::NotifIcon::Rob3D,
+                        );
+                    }
+                }
+                "toggle_eq" => {
+                    self.handle_command(HeadsetCommand::ToggleEqEnabled);
+                    let on = self.snap.settings.eq_enabled;
+                    if self.snap.settings.overlay.enabled && self.snap.settings.overlay.show_toggles {
+                        let prof = if self.snap.settings.eq_preset == EqPreset::Custom {
+                            self.snap
+                                .settings
+                                .active_profile_name
+                                .clone()
+                                .unwrap_or_else(|| "Custom".to_string())
+                        } else {
+                            self.snap.settings.eq_preset.label().to_string()
+                        };
+                        crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                            title: "Equalizer".to_string(),
+                            subtitle: if on { prof } else { "Bypassed".to_string() },
+                            badge: if on { "ON".to_string() } else { "OFF".to_string() },
+                            progress: None,
+                            icon: crate::overlay::OverlayIcon::Eq,
+                            dot_color: None,
+                            alert: false,
+                            settings: self.snap.settings.overlay,
+                        });
+                    }
+                    if notify {
+                        self.tray.notify_with_icon(
+                            "Equalizer",
+                            if on { "Equalizer enabled" } else { "Equalizer disabled" },
+                            false,
+                            crate::tray::NotifIcon::Rob3D,
+                        );
+                    }
+                }
+                "cycle_surround" => {
+                    let modes = crate::audio_dsp::SurroundMode::ALL;
+                    let cur = modes
+                        .iter()
+                        .position(|m| *m == self.snap.settings.surround_mode)
+                        .unwrap_or(0);
+                    let next_mode = modes[(cur + 1) % modes.len()];
+                    self.handle_command(HeadsetCommand::SetSurroundMode(next_mode));
+                    if self.snap.settings.overlay.enabled && self.snap.settings.overlay.show_toggles {
+                        let badge = if next_mode == crate::audio_dsp::SurroundMode::Off {
+                            "2.0"
+                        } else {
+                            "7.1"
+                        };
+                        crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                            title: "Rob3D".to_string(),
+                            subtitle: next_mode.short_label().to_string(),
+                            badge: badge.to_string(),
+                            progress: None,
+                            icon: crate::overlay::OverlayIcon::Rob3D,
+                            dot_color: None,
+                            alert: false,
+                            settings: self.snap.settings.overlay,
+                        });
+                    }
+                    if notify {
+                        self.tray.notify_with_icon(
+                            "Rob3D",
+                            format!("Switched to {}", next_mode.short_label()),
+                            false,
+                            crate::tray::NotifIcon::Rob3D,
+                        );
+                    }
+                }
+                "cycle_output" => {
+                    if self.snap.render_devices.len() < 2 {
+                        if self.snap.settings.overlay.enabled && self.snap.settings.overlay.show_toggles {
+                            crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                                title: "Output Device".to_string(),
+                                subtitle: "Only one device".to_string(),
+                                badge: "1".to_string(),
+                                progress: None,
+                                icon: crate::overlay::OverlayIcon::Output,
+                                dot_color: None,
+                                alert: false,
+                                settings: self.snap.settings.overlay,
+                            });
+                        }
+                        if notify {
+                            self.tray.notify_with_icon(
+                                "Output Device",
+                                "Only one playback device is available",
+                                false,
+                                crate::tray::NotifIcon::FirmX,
+                            );
+                        }
+                    } else {
+                        let cur = self
+                            .snap
+                            .render_guid
+                            .as_deref()
+                            .and_then(|id| self.snap.render_devices.iter().position(|d| d.id == id))
+                            .unwrap_or(0);
+                        let next_dev = self.snap.render_devices
+                            [(cur + 1) % self.snap.render_devices.len()]
+                        .clone();
+                        let next_label = crate::app::friendly_output_device_name(
+                            &next_dev.name,
+                            if next_dev.is_whg03p {
+                                Some(next_dev.mode)
+                            } else {
+                                None
+                            },
+                        );
+                        self.handle_command(HeadsetCommand::SelectRenderDevice(Some(next_dev.id)));
+                        if self.snap.settings.overlay.enabled && self.snap.settings.overlay.show_toggles {
+                            let badge = if next_dev.is_whg03p
+                                && next_dev.mode == HeadsetLinkMode::Bluetooth
+                            {
+                                "BT"
+                            } else if next_dev.is_whg03p
+                                || next_label.to_ascii_lowercase().contains("head")
+                            {
+                                "HP"
+                            } else {
+                                "SPK"
+                            };
+                            crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                                title: "Output Device".to_string(),
+                                subtitle: next_label.clone(),
+                                badge: badge.to_string(),
+                                progress: None,
+                                icon: crate::overlay::OverlayIcon::Output,
+                                dot_color: None,
+                                alert: false,
+                                settings: self.snap.settings.overlay,
+                            });
+                        }
+                        if notify {
+                            self.tray.notify_with_icon(
+                                "Output Device",
+                                format!("Switched to {next_label}"),
+                                false,
+                                crate::tray::NotifIcon::FirmX,
+                            );
+                        }
+                    }
+                }
+                "output_mute" => {
+                    let next = !self.snap.render_muted;
+                    self.handle_command(HeadsetCommand::SetRenderMute(next));
+                    if self.snap.settings.overlay.enabled && self.snap.settings.overlay.show_toggles {
+                        crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                            title: "Output Audio".to_string(),
+                            subtitle: if next { "Muted".to_string() } else { "Unmuted".to_string() },
+                            badge: if next { "MUTE".to_string() } else { format!("{}%", self.snap.render_vol_pct) },
+                            progress: if next { Some(0.0) } else { Some(self.snap.render_vol_pct as f32 / 100.0) },
+                            icon: if next {
+                                crate::overlay::OverlayIcon::SpeakerMuted
+                            } else {
+                                crate::overlay::OverlayIcon::Speaker
+                            },
+                            dot_color: None,
+                            alert: next,
+                            settings: self.snap.settings.overlay,
+                        });
+                    }
+                    if notify {
+                        self.tray.notify_with_icon(
+                            "Output Audio",
+                            if next { "Output muted" } else { "Output unmuted" },
+                            next,
+                            crate::tray::NotifIcon::FirmX,
+                        );
+                    }
+                }
+                "mic_mute" => {
+                    let next = !self.snap.capture_muted;
+                    self.handle_command(HeadsetCommand::SetCaptureMute(next));
+                    if self.snap.settings.overlay.enabled && self.snap.settings.overlay.show_toggles {
+                        crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                            title: "Microphone".to_string(),
+                            subtitle: if next { "Muted".to_string() } else { "Live".to_string() },
+                            badge: if next { "MUTE".to_string() } else { "ON".to_string() },
+                            progress: None,
+                            icon: if next {
+                                crate::overlay::OverlayIcon::MicMuted
+                            } else {
+                                crate::overlay::OverlayIcon::MicOn
+                            },
+                            dot_color: None,
+                            alert: next,
+                            settings: self.snap.settings.overlay,
+                        });
+                    }
+                    if notify {
+                        self.tray.notify_with_icon(
+                            "Microphone",
+                            if next { "Microphone muted" } else { "Microphone unmuted" },
+                            next,
+                            if next {
+                                crate::tray::NotifIcon::MicMuted
+                            } else {
+                                crate::tray::NotifIcon::MicOn
+                            },
+                        );
+                    }
+                }
+                "vol_up" | "vol_down" => {
+                    let delta = if key == "vol_up" { 5 } else { -5 };
+                    self.handle_command(HeadsetCommand::AdjustRenderVolume(delta));
+                    let v = self.snap.render_vol_pct;
+                    if self.snap.settings.overlay.enabled && self.snap.settings.overlay.show_volume {
+                        let sub = if v == 100 {
+                            "Max Ceiling".to_string()
+                        } else if v == 0 {
+                            "Floor Zero".to_string()
+                        } else if self.snap.render_name.is_empty() {
+                            "Master Volume".to_string()
+                        } else {
+                            crate::app::friendly_output_device_name(&self.snap.render_name, None)
+                        };
+                        crate::overlay::show_overlay(crate::overlay::OverlayEvent {
+                            title: "Output Volume".to_string(),
+                            subtitle: sub,
+                            badge: format!("{v}%"),
+                            progress: Some(v as f32 / 100.0),
+                            icon: if v == 0 {
+                                crate::overlay::OverlayIcon::SpeakerMuted
+                            } else {
+                                crate::overlay::OverlayIcon::Speaker
+                            },
+                            dot_color: None,
+                            alert: false,
+                            settings: self.snap.settings.overlay,
+                        });
+                    }
+                    if notify {
+                        self.tray.notify_with_icon(
+                            "Output Volume",
+                            format!("Volume {v}%"),
+                            false,
+                            crate::tray::NotifIcon::FirmX,
+                        );
+                    }
+                }
+                _ => {}
+            },
             HeadsetCommand::ResetAllAppVolumes => {
                 if let Some(rid) = self.snap.render_guid.clone() {
                     let mut count = 0usize;
@@ -1381,6 +1992,17 @@ impl HeadsetWorker {
                 self.emit_snapshot();
                 self.toast("Restored default global hotkeys.", false);
             }
+            HeadsetCommand::SetOverlaySettings(mut ov) => {
+                ov.opacity_pct = ov.opacity_pct.clamp(50, 100);
+                ov.duration_ds = ov.duration_ds.clamp(10, 50);
+                ov.scale_pct = ov.scale_pct.clamp(75, 140);
+                ov.offset_x = ov.offset_x.clamp(-240, 240);
+                ov.offset_y = ov.offset_y.clamp(-240, 240);
+                self.snap.settings.overlay = ov;
+                crate::overlay::set_settings(ov);
+                save_headset_settings(&self.snap.settings);
+                self.emit_snapshot();
+            }
             HeadsetCommand::ExportProfilesJson => {
                 if let Some(path) = crate::audio_dsp::pick_save_profiles_path() {
                     match crate::audio_dsp::export_profiles_json(&self.snap.settings)
@@ -1399,10 +2021,18 @@ impl HeadsetWorker {
             }
             HeadsetCommand::ImportProfilesJson => {
                 if let Some(path) = crate::audio_dsp::pick_open_profiles_path() {
-                    match std::fs::read_to_string(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|txt| crate::audio_dsp::import_profiles_json(&txt, &mut self.snap.settings))
-                    {
+                    let is_sqlite = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"));
+                    let res = if is_sqlite {
+                        crate::audio_dsp::import_boom3d_sqlite(&path, &mut self.snap.settings)
+                    } else {
+                        std::fs::read_to_string(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|txt| crate::audio_dsp::import_profiles_json(&txt, &mut self.snap.settings))
+                    };
+                    match res {
                         Ok((eq_n, dev_n)) => {
                             if self.snap.settings.per_device_profiles_enabled {
                                 if let Some(ref rid) = self.snap.render_guid {
@@ -1417,10 +2047,14 @@ impl HeadsetWorker {
                             save_headset_settings(&self.snap.settings);
                             write_robx_live_params(&self.snap.eq_apo, &self.snap.settings);
                             self.emit_snapshot();
-                            self.toast(
-                                format!("Imported {eq_n} EQ profile(s) & {dev_n} device profile(s)."),
-                                false,
-                            );
+                            let msg = if is_sqlite {
+                                format!("Imported {eq_n} Boom 3D EQ preset(s).")
+                            } else if eq_n == 0 && dev_n == 1 {
+                                "Imported Boom 3D Studio FX settings.".to_string()
+                            } else {
+                                format!("Imported {eq_n} EQ profile(s) & {dev_n} device profile(s).")
+                            };
+                            self.toast(msg, false);
                         }
                         Err(e) => self.toast(format!("Import failed: {e}"), true),
                     }
@@ -1437,6 +2071,20 @@ impl HeadsetWorker {
             HeadsetCommand::SelectRenderDevice(target) => {
                 let mut next = self.snap.settings.clone();
                 next.target_render_id = target;
+                self.handle_command(HeadsetCommand::ApplyDspSettings {
+                    settings: next,
+                    quiet: true,
+                });
+            }
+            HeadsetCommand::SelectCaptureDevice(target) => {
+                let mut next = self.snap.settings.clone();
+                next.target_capture_id = target.clone();
+                if let Some(ref cid) = target {
+                    // Sets Windows Default Device, Multimedia, AND Default Communications.
+                    if let Err(e) = core_audio::set_default_endpoint(cid) {
+                        self.toast(e, true);
+                    }
+                }
                 self.handle_command(HeadsetCommand::ApplyDspSettings {
                     settings: next,
                     quiet: true,
@@ -1927,6 +2575,7 @@ impl HeadsetWorker {
                 }
             }
             HeadsetCommand::Shutdown => {
+                self.mic_meter.stop();
                 self.sidetone.stop();
             }
         }
@@ -3744,245 +4393,229 @@ mod core_audio {
         }
     }
 
-    pub fn play_wav_on_endpoint(
-        render_id: Option<&str>,
-        wav: &[u8],
-        cancel_gen: &std::sync::atomic::AtomicU64,
-        my_gen: u64,
-        is_long_cue: bool,
-    ) -> bool {
-        let Some((src_sr, src_ch, pcm_bytes)) = parse_pcm16_wav(wav) else {
-            return false;
-        };
-        let src_ch = src_ch as usize;
-        let frame_bytes = src_ch * 2;
-        let total_src_frames = pcm_bytes.len() / frame_bytes;
-        if total_src_frames == 0 {
-            return false;
-        }
-        let rd_lr = |idx: usize| -> (f32, f32) {
-            let fi = idx.min(total_src_frames - 1);
-            let off = fi * frame_bytes;
-            let l = i16::from_le_bytes([pcm_bytes[off], pcm_bytes[off + 1]]) as f32 / 32768.0;
-            let r = if src_ch >= 2 {
-                i16::from_le_bytes([pcm_bytes[off + 2], pcm_bytes[off + 3]]) as f32 / 32768.0
-            } else {
-                l
-            };
-            (l, r)
-        };
+    /// Persistent shared-mode WASAPI render stream for zero-crackle crossfading cues.
+    pub struct PersistentSfxStream {
+        ac: ComPtr,
+        rc: ComPtr,
+        buf_frames: u32,
+        pub dst_sr: u32,
+        dst_ch: usize,
+        is_float: bool,
+        is_pcm16: bool,
+    }
 
-        unsafe {
-            let Some(en) = create_enumerator() else {
-                return false;
-            };
-            let dev = render_id
-                .and_then(|id| get_device_by_id(&en, id))
-                .or_else(|| {
-                    type GetDefaultFn = unsafe extern "system" fn(
-                        *mut c_void,
-                        i32,
-                        i32,
-                        *mut *mut c_void,
-                    ) -> i32;
-                    let f: GetDefaultFn = std::mem::transmute(en.method(4));
-                    let mut raw: *mut c_void = null_mut();
-                    if f(en.0 as *mut c_void, E_RENDER, E_MULTIMEDIA, &mut raw) == 0 {
-                        ComPtr::from_raw(raw)
-                    } else {
-                        None
+    impl PersistentSfxStream {
+        pub fn open(render_id: Option<&str>) -> Option<Self> {
+            unsafe {
+                let en = create_enumerator()?;
+                let dev = render_id
+                    .and_then(|id| get_device_by_id(&en, id))
+                    .or_else(|| {
+                        type GetDefaultFn = unsafe extern "system" fn(
+                            *mut c_void,
+                            i32,
+                            i32,
+                            *mut *mut c_void,
+                        ) -> i32;
+                        let f: GetDefaultFn = std::mem::transmute(en.method(4));
+                        let mut raw: *mut c_void = null_mut();
+                        if f(en.0 as *mut c_void, E_RENDER, E_MULTIMEDIA, &mut raw) == 0 {
+                            ComPtr::from_raw(raw)
+                        } else {
+                            None
+                        }
+                    })?;
+                let ac = activate(&dev, &IID_IAUDIO_CLIENT)?;
+
+                type GetMixFmtFn =
+                    unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> i32;
+                type InitFn = unsafe extern "system" fn(
+                    *mut c_void,
+                    i32,
+                    u32,
+                    i64,
+                    i64,
+                    *const WAVEFORMATEX,
+                    *const c_void,
+                ) -> i32;
+                type GetBufSizeFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+                type VoidFn = unsafe extern "system" fn(*mut c_void) -> i32;
+                type GetServiceFn =
+                    unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+                type RenGetBufFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut u8) -> i32;
+                type RenRelBufFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> i32;
+
+                let get_mix: GetMixFmtFn = std::mem::transmute(ac.method(8));
+                let mut fmt_p: *mut WAVEFORMATEX = null_mut();
+                if get_mix(ac.0 as *mut c_void, &mut fmt_p) != 0 || fmt_p.is_null() {
+                    if !fmt_p.is_null() {
+                        CoTaskMemFree(fmt_p as *const c_void);
                     }
-                });
-            let Some(dev) = dev else {
-                return false;
-            };
-            let Some(ac) = activate(&dev, &IID_IAUDIO_CLIENT) else {
-                return false;
-            };
-
-            type GetMixFmtFn = unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> i32;
-            type InitFn = unsafe extern "system" fn(
-                *mut c_void,
-                i32,
-                u32,
-                i64,
-                i64,
-                *const WAVEFORMATEX,
-                *const c_void,
-            ) -> i32;
-            type GetBufSizeFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
-            type GetPadFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
-            type VoidFn = unsafe extern "system" fn(*mut c_void) -> i32;
-            type GetServiceFn =
-                unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
-            type RenGetBufFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut u8) -> i32;
-            type RenRelBufFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> i32;
-
-            let get_mix: GetMixFmtFn = std::mem::transmute(ac.method(8));
-            let mut fmt_p: *mut WAVEFORMATEX = null_mut();
-            if get_mix(ac.0 as *mut c_void, &mut fmt_p) != 0 || fmt_p.is_null() {
-                if !fmt_p.is_null() {
+                    return None;
+                }
+                let fmt = *fmt_p;
+                let dst_ch = fmt.n_channels.max(1) as usize;
+                let dst_sr = fmt.n_samples_per_sec.max(8_000);
+                let bits = fmt.w_bits_per_sample;
+                let is_float = match fmt.w_format_tag {
+                    3 => bits == 32,
+                    1 => false,
+                    0xFFFE if fmt.cb_size >= 22 => {
+                        let sub_ptr = (fmt_p as *const u8).add(24) as *const u32;
+                        let sub_tag = std::ptr::read_unaligned(sub_ptr);
+                        sub_tag == 3 && bits == 32
+                    }
+                    _ => false,
+                };
+                let is_pcm16 = !is_float && bits == 16;
+                let is_pcm32 = !is_float && bits == 32;
+                if !is_float && !is_pcm16 && !is_pcm32 {
                     CoTaskMemFree(fmt_p as *const c_void);
+                    return None;
                 }
-                return false;
-            }
-            let fmt = *fmt_p;
-            let dst_ch = fmt.n_channels.max(1) as usize;
-            let dst_sr = fmt.n_samples_per_sec.max(8_000);
-            let bits = fmt.w_bits_per_sample;
-            let is_float = match fmt.w_format_tag {
-                3 => bits == 32,
-                1 => false,
-                0xFFFE if fmt.cb_size >= 22 => {
-                    let sub_ptr = (fmt_p as *const u8).add(24) as *const u32;
-                    let sub_tag = std::ptr::read_unaligned(sub_ptr);
-                    sub_tag == 3 && bits == 32
-                }
-                _ => false,
-            };
-            let is_pcm16 = !is_float && bits == 16;
-            let is_pcm32 = !is_float && bits == 32;
-            if !is_float && !is_pcm16 && !is_pcm32 {
+
+                // 40 ms shared-mode buffer: rock-solid against underruns yet ~2.5x snappier than 100 ms
+                let buf_hns: i64 = 400_000;
+                let init_fn: InitFn = std::mem::transmute(ac.method(3));
+                let hr = init_fn(ac.0 as *mut c_void, 0, 0, buf_hns, 0, fmt_p, null());
                 CoTaskMemFree(fmt_p as *const c_void);
-                return false;
-            }
-
-            // 60 ms shared-mode buffer: instant start and smooth playback through APO/RobX_DSP.
-            let buf_hns: i64 = 600_000;
-            let init_fn: InitFn = std::mem::transmute(ac.method(3));
-            let hr = init_fn(ac.0 as *mut c_void, 0, 0, buf_hns, 0, fmt_p, null());
-            CoTaskMemFree(fmt_p as *const c_void);
-            if hr != 0 {
-                return false;
-            }
-
-            let gs: GetServiceFn = std::mem::transmute(ac.method(14));
-            let mut rc_raw: *mut c_void = null_mut();
-            if gs(ac.0 as *mut c_void, &IID_IAUDIO_RENDER_CLIENT, &mut rc_raw) != 0 {
-                return false;
-            }
-            let Some(rc) = ComPtr::from_raw(rc_raw) else {
-                return false;
-            };
-
-            let get_bs: GetBufSizeFn = std::mem::transmute(ac.method(4));
-            let mut buf_frames = 0u32;
-            if get_bs(ac.0 as *mut c_void, &mut buf_frames) != 0 || buf_frames == 0 {
-                return false;
-            }
-            let get_pad: GetPadFn = std::mem::transmute(ac.method(6));
-            let ren_get: RenGetBufFn = std::mem::transmute(rc.method(3));
-            let ren_rel: RenRelBufFn = std::mem::transmute(rc.method(4));
-            let start_fn: VoidFn = std::mem::transmute(ac.method(10));
-            let stop_fn: VoidFn = std::mem::transmute(ac.method(11));
-
-            let ratio = src_sr as f64 / dst_sr as f64;
-            let total_dst_frames = ((total_src_frames as f64) / ratio).ceil() as usize;
-            let mut cursor = 0usize;
-
-            let write_frames = |dst_ptr: *mut u8, n: usize, cur: &mut usize| {
-                for i in 0..n {
-                    let src_pos = *cur as f64 * ratio;
-                    let idx0 = src_pos.floor() as usize;
-                    let frac = (src_pos - idx0 as f64) as f32;
-                    let (l, r) = if idx0 >= total_src_frames {
-                        (0.0_f32, 0.0_f32)
-                    } else {
-                        let (l0, r0) = rd_lr(idx0);
-                        let (l1, r1) = rd_lr(idx0 + 1);
-                        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
-                    };
-                    if is_float {
-                        let out = std::slice::from_raw_parts_mut(dst_ptr as *mut f32, n * dst_ch);
-                        if dst_ch == 1 {
-                            out[i] = 0.5 * (l + r);
-                        } else {
-                            out[i * dst_ch] = l;
-                            out[i * dst_ch + 1] = r;
-                            for c in 2..dst_ch {
-                                out[i * dst_ch + c] = 0.0;
-                            }
-                        }
-                    } else if is_pcm16 {
-                        let out = std::slice::from_raw_parts_mut(dst_ptr as *mut i16, n * dst_ch);
-                        if dst_ch == 1 {
-                            out[i] = ((0.5 * (l + r)).clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                        } else {
-                            out[i * dst_ch] = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                            out[i * dst_ch + 1] = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                            for c in 2..dst_ch {
-                                out[i * dst_ch + c] = 0;
-                            }
-                        }
-                    } else {
-                        let out = std::slice::from_raw_parts_mut(dst_ptr as *mut i32, n * dst_ch);
-                        if dst_ch == 1 {
-                            out[i] = ((0.5 * (l + r)).clamp(-1.0, 1.0) * 2_147_483_647.0).round()
-                                as i32;
-                        } else {
-                            out[i * dst_ch] =
-                                (l.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
-                            out[i * dst_ch + 1] =
-                                (r.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
-                            for c in 2..dst_ch {
-                                out[i * dst_ch + c] = 0;
-                            }
-                        }
-                    }
-                    *cur = (*cur).saturating_add(1);
+                if hr != 0 {
+                    return None;
                 }
-            };
 
-            let first_n = (buf_frames as usize).min(total_dst_frames);
-            if first_n > 0 {
+                let gs: GetServiceFn = std::mem::transmute(ac.method(14));
+                let mut rc_raw: *mut c_void = null_mut();
+                if gs(ac.0 as *mut c_void, &IID_IAUDIO_RENDER_CLIENT, &mut rc_raw) != 0 {
+                    return None;
+                }
+                let rc = ComPtr::from_raw(rc_raw)?;
+
+                let get_bs: GetBufSizeFn = std::mem::transmute(ac.method(4));
+                let mut buf_frames = 0u32;
+                if get_bs(ac.0 as *mut c_void, &mut buf_frames) != 0 || buf_frames == 0 {
+                    return None;
+                }
+
+                // Pre-fill initial buffer with silence so start never emits stale DAC noise
+                let ren_get: RenGetBufFn = std::mem::transmute(rc.method(3));
+                let ren_rel: RenRelBufFn = std::mem::transmute(rc.method(4));
                 let mut data: *mut u8 = null_mut();
-                if ren_get(rc.0 as *mut c_void, first_n as u32, &mut data) != 0 || data.is_null() {
+                if ren_get(rc.0 as *mut c_void, buf_frames, &mut data) == 0 && !data.is_null() {
+                    let byte_sz = buf_frames as usize * dst_ch * (bits as usize / 8);
+                    std::ptr::write_bytes(data, 0, byte_sz);
+                    let _ = ren_rel(rc.0 as *mut c_void, buf_frames, 0);
+                }
+
+                let start_fn: VoidFn = std::mem::transmute(ac.method(10));
+                if start_fn(ac.0 as *mut c_void) != 0 {
+                    return None;
+                }
+
+                Some(Self {
+                    ac,
+                    rc,
+                    buf_frames,
+                    dst_sr,
+                    dst_ch,
+                    is_float,
+                    is_pcm16,
+                })
+            }
+        }
+
+        pub fn pump(&mut self, mixer: &mut super::CueMixer) -> bool {
+            unsafe {
+                type GetPadFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+                type RenGetBufFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut u8) -> i32;
+                type RenRelBufFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> i32;
+                let get_pad: GetPadFn = std::mem::transmute(self.ac.method(6));
+                let mut pad = 0u32;
+                if get_pad(self.ac.0 as *mut c_void, &mut pad) != 0 {
                     return false;
                 }
-                write_frames(data, first_n, &mut cursor);
-                let _ = ren_rel(rc.0 as *mut c_void, first_n as u32, 0);
+                let avail = self.buf_frames.saturating_sub(pad) as usize;
+                if avail == 0 {
+                    return true;
+                }
+                let ren_get: RenGetBufFn = std::mem::transmute(self.rc.method(3));
+                let ren_rel: RenRelBufFn = std::mem::transmute(self.rc.method(4));
+                let mut data: *mut u8 = null_mut();
+                if ren_get(self.rc.0 as *mut c_void, avail as u32, &mut data) != 0 || data.is_null() {
+                    return false;
+                }
+                self.write_mixed(data, avail, mixer);
+                let _ = ren_rel(self.rc.0 as *mut c_void, avail as u32, 0);
+                true
             }
-            if start_fn(ac.0 as *mut c_void) != 0 {
-                return false;
-            }
+        }
 
-            let sleep_ms = if is_long_cue { 8 } else { 5 };
-            while cursor < total_dst_frames
-                && cancel_gen.load(std::sync::atomic::Ordering::Acquire) == my_gen
-            {
-                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-                let mut pad = 0u32;
-                if get_pad(ac.0 as *mut c_void, &mut pad) != 0 {
-                    break;
+        pub fn flush_frames(&mut self, mixer: &mut super::CueMixer, ms: u32) -> bool {
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(ms as u64) {
+                if !self.pump(mixer) {
+                    return false;
                 }
-                let avail = buf_frames.saturating_sub(pad) as usize;
-                let n = avail.min(total_dst_frames - cursor);
-                if n > 0 {
-                    let mut data: *mut u8 = null_mut();
-                    if ren_get(rc.0 as *mut c_void, n as u32, &mut data) != 0 || data.is_null() {
-                        break;
-                    }
-                    write_frames(data, n, &mut cursor);
-                    let _ = ren_rel(rc.0 as *mut c_void, n as u32, 0);
-                }
+                std::thread::sleep(std::time::Duration::from_millis(4));
             }
-
-            // Let remaining buffered tail play out smoothly unless preempted by a newer cue.
-            if cancel_gen.load(std::sync::atomic::Ordering::Acquire) == my_gen {
-                let max_wait = std::time::Instant::now()
-                    + std::time::Duration::from_millis(if is_long_cue { 180 } else { 85 });
-                while std::time::Instant::now() < max_wait
-                    && cancel_gen.load(std::sync::atomic::Ordering::Acquire) == my_gen
-                {
-                    let mut pad = 0u32;
-                    if get_pad(ac.0 as *mut c_void, &mut pad) != 0 || pad == 0 {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(4));
-                }
-            }
-            let _ = stop_fn(ac.0 as *mut c_void);
             true
+        }
+
+        pub fn is_drained(&self) -> bool {
+            unsafe {
+                type GetPadFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+                let get_pad: GetPadFn = std::mem::transmute(self.ac.method(6));
+                let mut pad = 0u32;
+                get_pad(self.ac.0 as *mut c_void, &mut pad) != 0 || pad == 0
+            }
+        }
+
+        pub fn stop(self) {
+            unsafe {
+                type VoidFn = unsafe extern "system" fn(*mut c_void) -> i32;
+                let stop_fn: VoidFn = std::mem::transmute(self.ac.method(11));
+                let _ = stop_fn(self.ac.0 as *mut c_void);
+            }
+        }
+
+        unsafe fn write_mixed(&self, dst_ptr: *mut u8, n: usize, mixer: &mut super::CueMixer) {
+            let dst_ch = self.dst_ch;
+            for i in 0..n {
+                let (l, r) = mixer.next_frame(self.dst_sr);
+                if self.is_float {
+                    let out = std::slice::from_raw_parts_mut(dst_ptr as *mut f32, n * dst_ch);
+                    if dst_ch == 1 {
+                        out[i] = 0.5 * (l + r);
+                    } else {
+                        out[i * dst_ch] = l;
+                        out[i * dst_ch + 1] = r;
+                        for c in 2..dst_ch {
+                            out[i * dst_ch + c] = 0.0;
+                        }
+                    }
+                } else if self.is_pcm16 {
+                    let out = std::slice::from_raw_parts_mut(dst_ptr as *mut i16, n * dst_ch);
+                    if dst_ch == 1 {
+                        out[i] = ((0.5 * (l + r)).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    } else {
+                        out[i * dst_ch] = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        out[i * dst_ch + 1] = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        for c in 2..dst_ch {
+                            out[i * dst_ch + c] = 0;
+                        }
+                    }
+                } else {
+                    let out = std::slice::from_raw_parts_mut(dst_ptr as *mut i32, n * dst_ch);
+                    if dst_ch == 1 {
+                        out[i] = ((0.5 * (l + r)).clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+                    } else {
+                        out[i * dst_ch] = (l.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+                        out[i * dst_ch + 1] = (r.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+                        for c in 2..dst_ch {
+                            out[i * dst_ch + c] = 0;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4890,6 +5523,212 @@ mod sidetone {
             }
         }
     }
+
+    /// Lightweight read-only shared-mode WASAPI capture tap solely for keeping live
+    /// microphone level meters active while FirmX is open and Sidetone is off.
+    /// Never modifies endpoint volume, mute, format, or APO settings.
+    pub struct MicMeterTap {
+        active_id: Option<String>,
+        stop_flag: Arc<AtomicBool>,
+        peak_bits: Arc<AtomicU32>,
+        last_fail_at: Option<std::time::Instant>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl MicMeterTap {
+        pub fn new() -> Self {
+            Self {
+                active_id: None,
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                peak_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+                last_fail_at: None,
+                thread: None,
+            }
+        }
+
+        pub fn peak(&self) -> f32 {
+            f32::from_bits(self.peak_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+        }
+
+        pub fn ensure_running(&mut self, capture_id: &str) {
+            if self.active_id.as_deref() == Some(capture_id) {
+                if self.thread.as_ref().is_some_and(|h| !h.is_finished()) {
+                    return;
+                }
+                if self
+                    .last_fail_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+                {
+                    return;
+                }
+            }
+            self.stop();
+            self.stop_flag.store(false, Ordering::SeqCst);
+            self.peak_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+            let id_owned = capture_id.to_string();
+            let id_thread = id_owned.clone();
+            let stop = Arc::clone(&self.stop_flag);
+            let peak_bits = Arc::clone(&self.peak_bits);
+            match std::thread::Builder::new()
+                .name("firmx-mic-meter".to_string())
+                .spawn(move || {
+                    let _com = ComGuard::init();
+                    let _ = run_meter_loop(&id_thread, &stop, &peak_bits);
+                    peak_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                }) {
+                Ok(h) => {
+                    self.active_id = Some(id_owned);
+                    self.last_fail_at = None;
+                    self.thread = Some(h);
+                }
+                Err(_) => {
+                    self.last_fail_at = Some(std::time::Instant::now());
+                }
+            }
+        }
+
+        pub fn stop(&mut self) {
+            self.stop_flag.store(true, Ordering::SeqCst);
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+            self.active_id = None;
+            self.peak_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    impl Drop for MicMeterTap {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn run_meter_loop(
+        capture_id: &str,
+        stop: &Arc<AtomicBool>,
+        peak_bits: &Arc<AtomicU32>,
+    ) -> Result<(), String> {
+        unsafe {
+            let en = create_enumerator().ok_or("Core Audio unavailable")?;
+            let cap_dev = get_device_by_id(&en, capture_id).ok_or("Mic endpoint not found")?;
+            let cap_ac = activate(&cap_dev, &IID_IAUDIO_CLIENT).ok_or("Mic client failed")?;
+
+            type GetMixFmtFn = unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> i32;
+            type InitFn = unsafe extern "system" fn(*mut c_void, i32, u32, i64, i64, *const WAVEFORMATEX, *const c_void) -> i32;
+            type VoidFn = unsafe extern "system" fn(*mut c_void) -> i32;
+            type GetServiceFn = unsafe extern "system" fn(*mut c_void, *const windows_sys::core::GUID, *mut *mut c_void) -> i32;
+            type CapGetBufFn = unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32, *mut u64, *mut u64) -> i32;
+            type CapRelBufFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+            type NextPktFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+
+            let get_mix_c: GetMixFmtFn = std::mem::transmute(cap_ac.method(8));
+            let mut cap_fmt_p: *mut WAVEFORMATEX = null_mut();
+            if get_mix_c(cap_ac.0 as *mut c_void, &mut cap_fmt_p) != 0 || cap_fmt_p.is_null() {
+                return Err("Mix format failed".to_string());
+            }
+            let cap_fmt = *cap_fmt_p;
+            let init_c: InitFn = std::mem::transmute(cap_ac.method(3));
+            let hr_c = init_c(
+                cap_ac.0 as *mut c_void,
+                AUDCLNT_SHAREMODE_SHARED,
+                0,
+                400_000, // 40 ms lightweight passive monitoring buffer
+                0,
+                cap_fmt_p,
+                null(),
+            );
+            CoTaskMemFree(cap_fmt_p as *const c_void);
+            if hr_c != 0 {
+                return Err(format!("Mic meter init failed: 0x{hr_c:08X}"));
+            }
+
+            let gs_c: GetServiceFn = std::mem::transmute(cap_ac.method(14));
+            let mut cc_raw: *mut c_void = null_mut();
+            let _ = gs_c(cap_ac.0 as *mut c_void, &IID_IAUDIO_CAPTURE_CLIENT, &mut cc_raw);
+            let Some(cap_client) = ComPtr::from_raw(cc_raw) else {
+                return Err("Capture client missing".to_string());
+            };
+            let start_c: VoidFn = std::mem::transmute(cap_ac.method(10));
+            let stop_c: VoidFn = std::mem::transmute(cap_ac.method(11));
+            if start_c(cap_ac.0 as *mut c_void) != 0 {
+                return Err("Mic meter start failed".to_string());
+            }
+
+            let cap_get: CapGetBufFn = std::mem::transmute(cap_client.method(3));
+            let cap_rel: CapRelBufFn = std::mem::transmute(cap_client.method(4));
+            let cap_next: NextPktFn = std::mem::transmute(cap_client.method(5));
+            let cap_ch = cap_fmt.n_channels.max(1) as usize;
+            let cap_is_f32 = cap_fmt.w_bits_per_sample == 32;
+            let mut cur_peak = 0.0_f32;
+
+            while !stop.load(Ordering::Relaxed) {
+                let mut pkt_frames = 0u32;
+                if cap_next(cap_client.0 as *mut c_void, &mut pkt_frames) != 0 {
+                    break;
+                }
+                let mut saw_packet = false;
+                while pkt_frames > 0 && !stop.load(Ordering::Relaxed) {
+                    saw_packet = true;
+                    let mut data_p: *mut u8 = null_mut();
+                    let mut got = 0u32;
+                    let mut flags = 0u32;
+                    let mut dev_pos = 0u64;
+                    let mut qpc = 0u64;
+                    if cap_get(
+                        cap_client.0 as *mut c_void,
+                        &mut data_p,
+                        &mut got,
+                        &mut flags,
+                        &mut dev_pos,
+                        &mut qpc,
+                    ) != 0
+                    {
+                        break;
+                    }
+                    if got > 0 {
+                        let mut pmax = 0.0_f32;
+                        if (flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0 && !data_p.is_null() {
+                            let n = got as usize * cap_ch;
+                            if cap_is_f32 {
+                                let sl = std::slice::from_raw_parts(data_p as *const f32, n);
+                                for &s in sl {
+                                    let a = s.abs();
+                                    if a.is_finite() && a > pmax {
+                                        pmax = a;
+                                    }
+                                }
+                            } else {
+                                let sl = std::slice::from_raw_parts(data_p as *const i16, n);
+                                for &s in sl {
+                                    let a = (s as f32).abs() / 32768.0;
+                                    if a > pmax {
+                                        pmax = a;
+                                    }
+                                }
+                            }
+                        }
+                        cur_peak = if pmax >= cur_peak {
+                            pmax.min(1.0)
+                        } else {
+                            cur_peak * 0.72 + pmax * 0.28
+                        };
+                        peak_bits.store(cur_peak.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                    }
+                    let _ = cap_rel(cap_client.0 as *mut c_void, got);
+                    if cap_next(cap_client.0 as *mut c_void, &mut pkt_frames) != 0 {
+                        break;
+                    }
+                }
+                if !saw_packet {
+                    cur_peak *= 0.85;
+                    peak_bits.store(cur_peak.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            let _ = stop_c(cap_ac.0 as *mut c_void);
+            Ok(())
+        }
+    }
 }
 
 /// Extracts a crisp `32x32` premultiplied-alpha RGBA icon directly from a running Windows
@@ -5350,6 +6189,40 @@ Driver Version:     03/09/2023 16.51.4.105
         assert!(saved_a.ambience_enabled);
         assert!(saved_a.pitch_enabled);
         assert_eq!(saved_a.speaker_mask, 0b0011_1111);
+    }
+
+    #[test]
+    fn cue_mixer_crossfades_rapid_interruptions_without_clicks_or_clipping() {
+        let up = crate::audio_dsp::build_volume_sfx_wav_stereo_48k(
+            crate::audio_dsp::VolumeSfxKind::StepUp,
+        );
+        let dn = crate::audio_dsp::build_volume_sfx_wav_stereo_48k(
+            crate::audio_dsp::VolumeSfxKind::CeilingMax,
+        );
+        let mut mixer = super::CueMixer::new();
+        assert!(mixer.enqueue(super::CueBytes::Owned(up.clone()), 48_000, 0, false));
+        let mut prev_l = 0.0_f32;
+        let mut prev_r = 0.0_f32;
+        let mut max_step = 0.0_f32;
+        let mut max_abs = 0.0_f32;
+
+        // Interrupt rapidly 6 times right through the middle of active waveforms
+        for step in 0..4800usize {
+            if step == 400 || step == 850 || step == 1200 || step == 1600 || step == 2000 {
+                let w = if step % 2 == 0 { dn.clone() } else { up.clone() };
+                assert!(mixer.enqueue(super::CueBytes::Owned(w), 48_000, 0, true));
+            }
+            let (l, r) = mixer.next_frame(48_000);
+            max_step = max_step.max((l - prev_l).abs()).max((r - prev_r).abs());
+            max_abs = max_abs.max(l.abs()).max(r.abs());
+            prev_l = l;
+            prev_r = r;
+        }
+        assert!(max_abs <= 0.98, "soft limiter must prevent clipping: {max_abs}");
+        assert!(
+            max_step < 0.12,
+            "rapid cue interruption must not jump/crackle (max_step={max_step})"
+        );
     }
 
     #[test]
